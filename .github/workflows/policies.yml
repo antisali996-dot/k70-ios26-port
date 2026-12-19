@@ -16,6 +16,10 @@ name: k70-ios26-policies
 on:
   workflow_dispatch:
     inputs:
+      data_seed_only:
+        description: Generate a new 23G90 Data seed for a first installation
+        type: boolean
+        default: false
       use_local_ipsw:
         description: >-
           Download the whole 11.48 GB IPSW and verify its SHA-256 first, then let unixnu read
@@ -38,7 +42,42 @@ defaults:
     shell: bash
 
 jobs:
+  data-seed:
+    if: inputs.data_seed_only
+    runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare pinned UniXNU tools
+        run: |
+          set -euo pipefail
+          git init -q UniXNU
+          git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C UniXNU fetch -q --depth 1 origin "$UNIXNU_PIN"
+          git -C UniXNU checkout -q FETCH_HEAD
+          test "$(git -C UniXNU rev-parse HEAD)" = "$UNIXNU_PIN"
+          git -C UniXNU submodule update -q --init --depth 1 drivers/DarwinBoot
+          git -C UniXNU apply "$GITHUB_WORKSPACE/patches/upstream/ipsw-identity-optional-restorebehavior.patch"
+          mkdir -p UniXNU/build
+          brew install blacktop/tap/ipsw
+      - name: Generate and inspect the Data seed
+        run: python3 scripts/make-23g90-data-artifact.py
+      - name: Upload the installation seed and its identity
+        uses: actions/upload-artifact@v4
+        with:
+          name: k70-23g90-data-seed
+          path: |
+            data-seed/data.dbr
+            data-seed/data.json
+          if-no-files-found: error
+          retention-days: 14
+
   policies:
+    if: ${{ !inputs.data_seed_only }}
     runs-on: macos-26
     timeout-minutes: 300
     steps:
