@@ -61,3 +61,13 @@ CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/
 # Data seed this board does not carry yet.
 CONFIG_XNU_OWNER_ROOT_AUDIT=y
 CONFIG_XNU_OWNER_ROOT_TRUST=y
+# Enable the owner SystemOS union: without it dyld cannot find libSystem.B.dylib
+# (DYLD_EXIT_REASON_DYLIB_MISSING, OS_REASON_DYLD subcode 1) because the dyld
+# shared cache lives on the SystemOS cryptex volume, which must be mounted as a
+# read-only union over /. CACHE_STARTUP also sets the commpage dyld no-ignition
+# bit; UNION_SYSTEMOS requires CACHE_STARTUP=1 and CRYPTEX_FILES=0.
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="FD6A9957-3B99-47DB-952F-93A5416D29BF"
+
