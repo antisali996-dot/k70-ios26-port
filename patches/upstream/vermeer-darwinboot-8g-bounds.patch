@@ -1,0 +1,40 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -636,6 +636,13 @@
+   CHAR16                Line[96];
+ 
+   *Address = 0;
++  // This diagnostic firmware is for the measured Vermeer DRAM layout.
++  const UINT64 VermeerWindow = 0x200000000ULL;
++  const UINT64 VermeerHighStart = 0x8C0000000ULL;
++  const UINT64 VermeerHighEnd = 0xAFFFFF000ULL;
++  if ((WindowSize == VermeerWindow) && (WindowFloor < VermeerHighStart)) {
++    WindowFloor = VermeerHighStart;
++  }
+   Map = NULL;
+   Capacity = 0;
+   Status = GetMap (&Map, &Capacity, &Size, &Key, &Stride);
+@@ -648,6 +655,9 @@
+     if (Candidate == 0) { Status = EFI_OUT_OF_RESOURCES; break; }
+     SkipUsable = Usable;
+     SkipAddress = Candidate;
++    if ((WindowSize == VermeerWindow) && (Candidate > VermeerHighEnd - VermeerWindow)) {
++      continue;
++    }
+     Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (HeadSize), &Candidate);
+     if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
+   }
+@@ -1098,6 +1108,13 @@
+   if (!AdtWindowConsistent (WindowFloor, ExcludedOffset)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
++  if (WindowSize == 0x200000000ULL) {
++    if ((ExcludedOffset == MAX_UINTN) || !DarwinBootArgDisabled (CommandLine, "window-auto=0")) {
++      Status = EFI_UNSUPPORTED;
++      goto Fail;
++    }
++    Print (L"VERMEER-8G-BOUNDED: restrict allocation to measured high DRAM\n");
++  }
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
+   if (Request->Ramdisk != NULL) {
+     if ((RamdiskOffset == MAX_UINTN) || (U64 ((UINT8 *)Tree + RamdiskOffset) != 0) ||
