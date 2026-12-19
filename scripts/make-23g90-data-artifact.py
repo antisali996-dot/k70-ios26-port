@@ -39,21 +39,39 @@ def attached(image, *options):
         subprocess.run(["hdiutil", "detach", devices[0]], check=True)
 
 
-def data_uuid(image):
-    with attached(image, "-nomount", "-imagekey", "diskimage-class=CRawDiskImage") as (_, devices):
-        attached_ids = {Path(device).name for device in devices}
-        listing = plistlib.loads(subprocess.check_output(["diskutil", "apfs", "list", "-plist"]))
-        volumes = [
-            volume["DeviceIdentifier"]
-            for container in listing["Containers"]
-            if any(store["DeviceIdentifier"] in attached_ids for store in container["PhysicalStores"])
-            for volume in container["Volumes"]
-            if volume.get("Name") == "Data"
-        ]
-        if len(volumes) != 1:
-            raise RuntimeError(f"expected one Data volume in the seed, found {len(volumes)}")
-        info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", volumes[0]]))
-        return str(uuid.UUID(info["VolumeUUID"])).upper()
+def prepare_generator():
+    # The pinned grow step reattaches a raw image and cannot identify its
+    # APFS container on macos-26. Create the installation at its final size.
+    generator = UNIXNU / "scripts/make-data-seed.py"
+    source = generator.read_text(encoding="utf-8")
+    edits = (
+        ("'-size', '32m'", "'-size', f'{args.gib}g'"),
+        (
+            "        finally:\n            subprocess.run(['hdiutil', 'detach', device], check=True)",
+            "            info = plistlib.loads(subprocess.check_output(['diskutil', 'info', '-plist', mount]))\n"
+            "            if info.get('VolumeName') != 'Data' or not info.get('VolumeUUID'):\n"
+            "                raise RuntimeError('mounted APFS seed has no Data volume identity')\n"
+            "            args.output.with_suffix('.uuid').write_text(info['VolumeUUID'], encoding='ascii')\n"
+            "        finally:\n            subprocess.run(['hdiutil', 'detach', device], check=True)",
+        ),
+        (
+            "        base = work / 'base.dbr'\n"
+            "        packed_ramdisk.pack(raw, base)\n"
+            "        candidate = work / 'data.dbr'\n"
+            "        subprocess.run([sys.executable, ROOT / 'scripts/seed-data-grow.py', '--gib', str(args.gib), base, candidate], check=True)\n"
+            "        candidate.replace(args.output)",
+            "        if raw.stat().st_size != args.gib * 1024**3:\n"
+            "            raise RuntimeError('APFS image size differs from the requested size')\n"
+            "        packed_ramdisk.pack(raw, args.output)",
+        ),
+    )
+    for original, replacement in edits:
+        if source.count(original) != 1:
+            raise RuntimeError("the pinned seed generator differs from the reviewed source")
+        source = source.replace(original, replacement)
+    compile(source, str(generator), "exec")
+    generator.write_text(source, encoding="utf-8")
+    return generator
 
 
 def main():
@@ -65,6 +83,7 @@ def main():
     output = ROOT / "data-seed"
     output.mkdir(exist_ok=False)
     seed = output / "data.dbr"
+    generator = prepare_generator()
     with tempfile.TemporaryDirectory(prefix="k70-23g90-", dir=os.environ["RUNNER_TEMP"]) as tmp:
         work = Path(tmp)
         ipsw = work / "donor.ipsw"
@@ -91,21 +110,18 @@ def main():
             ]
             if len(mounts) != 1:
                 raise RuntimeError(f"expected one 23G90 OS mount, found {len(mounts)}")
-            subprocess.run([sys.executable, str(UNIXNU / "scripts/make-data-seed.py"),
+            subprocess.run([sys.executable, str(generator),
                             str(mounts[0]), str(seed), "--gib", "4", "--build", "23G90", "--skip-setup"],
                            cwd=UNIXNU, check=True)
         os_image.unlink()
-        logical, extents = packed_ramdisk.regions(seed.read_bytes())
+        logical, _ = packed_ramdisk.regions(seed.read_bytes())
         if logical != LOGICAL_BYTES:
             raise RuntimeError("Data seed does not describe a 4 GiB disk")
-        raw = work / "data.raw"
-        with raw.open("xb") as stream:
-            stream.truncate(logical)
-            for offset, page_data in extents:
-                stream.seek(offset)
-                stream.write(page_data)
+        identity = seed.with_suffix(".uuid")
+        volume_uuid = str(uuid.UUID(identity.read_text(encoding="ascii").strip())).upper()
+        identity.unlink()
         report = {"build": "23G90", "format": "DBRDISK1", "logical_bytes": logical,
-                  "packed_bytes": seed.stat().st_size, "data_volume_uuid": data_uuid(raw),
+                  "packed_bytes": seed.stat().st_size, "data_volume_uuid": volume_uuid,
                   "sha256": digest(seed)}
         encoded = json.dumps(report, indent=2) + "\n"
         (output / "data.json").write_text(encoded, encoding="utf-8")
