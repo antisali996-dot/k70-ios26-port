@@ -70,6 +70,8 @@ jobs:
           git -C UniXNU submodule update --init --depth 1 drivers/DarwinBoot
           git -C UniXNU/drivers/DarwinBoot apply "$GITHUB_WORKSPACE/patches/upstream/vermeer-darwinboot-8g-bounds.patch"
           ln -s ../drivers/DarwinBoot/DarwinBootPkg UniXNU/package/DarwinBootPkg
+      - name: Refresh the Ubuntu package indexes
+        run: sudo apt-get update
       - name: Build the bounded Vermeer firmware
         working-directory: uefi
         run: |
