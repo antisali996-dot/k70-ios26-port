@@ -65,6 +65,8 @@ jobs:
           echo "DarwinBoot: $(git -C UniXNU/drivers/DarwinBoot rev-parse HEAD)"
 
       - name: Use this repository as the board repository
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # This repository IS the board repository: board.toml sits at its root and
@@ -73,8 +75,11 @@ jobs:
           test -f "$GITHUB_WORKSPACE/board.toml" || { echo "board.toml missing"; exit 1; }
           git init -q UniXNU-vermeer
           git -C UniXNU-vermeer remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git -C UniXNU-vermeer fetch -q --depth 1 origin "$GITHUB_SHA"
+          HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '
+')
+          git -C UniXNU-vermeer -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $HEADER" fetch -q --depth 1 origin "$GITHUB_SHA"
           git -C UniXNU-vermeer checkout -q FETCH_HEAD
+          test "$(git -C UniXNU-vermeer rev-parse HEAD)" = "$GITHUB_SHA"
           echo "board repo: $(git -C UniXNU-vermeer rev-parse HEAD)"
 
       - name: Inject K70 diagnostic overlay patches (CI1)
