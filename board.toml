@@ -174,7 +174,7 @@ panic_screen = false
 # kt_fixed_zones=120 sizes the fixed kalloc zones (kalloc.c:463 TUNABLE). -no_slto_panic
 # keeps the SLTO check from panicking (startup.c:575). Both are memory/startup switches that
 # do not depend on board hardware, and the reference board passes them for this profile.
-kernel_args = ["-v", "serial=3", "debug=0x144", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "native-source-storage=1", "native-ufs-root=1", "vermeer-root-partition=unixnu", "log=1", "memory-outside=1"]
+kernel_args = ["-v", "serial=3", "debug=0x144", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "native-source-storage=1", "native-ufs-root=1", "vermeer-root-partition=unixnu", "window-auto=0", "data-persist=1", "log=1", "memory-outside=1"]
 
 # The signed root-policy sidecar. build-sheng-source-storage.py assembles it from
 # scripts/policies/<build>/{OS,SystemOS} as a VROOTB01 container, and the payload step copies it
@@ -194,21 +194,16 @@ root_policies = "m4-root/root-policies.bin"
 # 0x8142 is the ApChipID the profile's restore image reports for iPad17,3 (profile chip_id
 # 33090), which is also what the reference board states for this profile.
 chip_id = "0x8150"
-# DarwinBoot reserves one contiguous conventional-memory run of this size and places the
-# kernel window inside it. The value must stay inside the DRAM the ADT declares, which is one
-# contiguous range: the DTS memory node gives 0x80000000 + 0x80000000 (2 GiB), and the ADT can
-# only describe that single range.
-#
-# With 0x130000000 (4.75 GiB) no low run is large enough, so DarwinBoot took the window from
-# the 8 GiB bank at 0xA00000000 instead. The kernel then entered at physical 0x8C0190000 and
-# panicked in arm_vm_init.c:1107 (!l2va_active || ...): x1 was the PTE 0x00000008c0190683 for
-# that address, outside the 2 GiB the ADT claims. VermeerBootMemoryDxe's own
-# "ADD_BELOW SIZE_4GB - stay inside what the MMU setup maps" is the same boundary.
-#
-# 256 MiB is DarwinBoot's default and holds this image, the ADT and boot_args while fitting in
-# the low range. Raise it only together with a larger DTS memory node and a device-tree that
-# still describes one contiguous range.
-owned_memory_size = "0x10000000"
+# DarwinBoot window: the bounded Vermeer diagnostic loader (VERMEER-8G-BOUNDED) accepts the
+# measured high DRAM span 0x8C0000000..0xAFFFFF000 only with window-auto=0 and an 8 GiB
+# window, so DarwinBoot places the XNU window there and lists the holes/firmware reservations
+# of that span through /chosen/darwinboot-memory-excluded (64 slots).
+# packed_data_ramdisk selects the PackedRAMDisk placeholder for the 23G90 Data seed
+# (scratch-data.img, DBRDISK1); the kernel mounts that APFS Data volume on /private/var using
+# the volume UUID recorded in configs/vermeer_defconfig.
+owned_memory_size = "0x200000000"
+packed_data_ramdisk = true
+persistent_data = true
 # High-bank window with excluded ranges: with /chosen/darwinboot-memory-excluded present
 # DarwinBoot's window-auto sizes the window to the whole usable span above 4 GiB
 # (0x880000000..0xB00000000 on the 12 GiB vermeer, 10 GiB) and lists every gap / firmware
@@ -238,6 +233,9 @@ unique_chip_id = "required"
 # no PMGR to publish. The reference board declares the same flag for this reason.
 [adt.defaults.u32]
 vmm-present = 1
+# The kernel is built with CONFIG_VNODES=1024 (xsmall) and would clip desiredvnodes to 1024;
+# the reference board sets 32768 before that clip so the launchd session has enough vnodes.
+"kern.maxvnodes" = 32768
 
 # This SoC has no CTRR, so kernel text stays writable by hardware and XNU has to be told.
 # iBoot writes this property on Apple SoCs; ml_unsafe_kernel_text_init()
@@ -255,31 +253,10 @@ vmm-present = 1
 [adt.chosen.u32]
 kernel-ctrr-to-be-enabled = 0
 
-# A bring-up boot-set identity, so launchd's mount phase has something to check.
-#
-# Launchd runs /sbin/mount and the child exits 66 when the kernel has published no
-# /chosen/boot-manifest-hash. The kernel logs the reason before that: AppleARMSFRManifest looks
-# for /chosen/boot-object-manifests, then /chosen/secure-boot-hashes inside it, then the
-# boot-manifest-hash key, and with none of them present it reports
-#
-#   AppleARMSFRManifest: Error: Failed to open reg-entry /chosen/secure-boot-hashes
-#   AppleARMSFRManifest: Error: Failed to find entry /chosen/iBoot
-#   AppleARMSFRManifest: Error: Failed to publish sfr manifest
-#
-# Those errors are non-fatal - the boot reaches IOKit, APFS and the root-device lookup with
-# them on screen - so this property does not affect reaching a root device. It matters one
-# stage later. Two other boards on this kernel hit exactly this: marble's launchd mount phase
-# exited 66 with "failed to get boot-manifest-hash", and sirius passed mount-phase-1 and
-# mount-phase-2 and reported "Early boot complete" only after supplying the value.
-#
-# The value is a development-only bring-up identity, the SHA-384 of "VermeerBringup.BootSet.v1"
-# with its NUL, exactly as marble uses SHA-384 of "MarbleBringup.BootSet.v1\0" and sirius uses
-# "UkeBringup.BootSet.v1\0". It is opaque material that lets the mount phase see a stable boot
-# set; it is not an owner signature and it authenticates nothing. The verified paths stay
-# fail-closed, and this is the reason the property is documented here rather than silently
-# generated: whoever reads the record must see that this board's root is unauthenticated.
-[adt.chosen.bytes]
-boot-manifest-hash = "811d0a8bc9773098800a583abdf20cdfb481c8ffe0ef6474b5a71807b58022fea06a54f7c9a1e82d7b6dc7fd1fc4106f"
+# /chosen/boot-manifest-hash is published by the kernel at boot: CONFIG_XNU_OWNER_BOOT_MANIFEST=1
+# (configs/vermeer_defconfig) derives it from the verified owner OS/SystemOS manifests in
+# native_owner_publish_boot_manifest(). The old static bring-up hash must stay absent here:
+# the owner publisher refuses to replace an existing boot-manifest-hash (status 3 -> EAUTH).
 
 # The profile's prelink-regression policy is suspended for this board.
 #

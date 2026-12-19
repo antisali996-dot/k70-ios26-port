@@ -64,8 +64,8 @@ CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/
 # third boot proved everything before it - transport, GPT, manifest, policy authentication, window
 # verification, publication and the mount itself - and then panicked at that gate. sheng-27 sets
 # both flags for this profile; the baseline's own validation accepts them with XNU_SOURCE_STORAGE=y.
-# The Data-volume, cache-mount and SystemOS-union members of the family stay off: each needs a
-# Data seed this board does not carry yet.
+# The cache/union members below belong to the owner path; the Data-volume members
+# (owner boot manifest + NativeRamBlock + DATA_MOUNT) follow at the end.
 CONFIG_XNU_OWNER_ROOT_AUDIT=y
 CONFIG_XNU_OWNER_ROOT_TRUST=y
 # Enable the owner SystemOS union: without it dyld cannot find libSystem.B.dylib
@@ -77,4 +77,15 @@ CONFIG_XNU_OWNER_CACHE_MOUNT=y
 CONFIG_XNU_OWNER_CACHE_STARTUP=y
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
 CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="FD6A9957-3B99-47DB-952F-93A5416D29BF"
+# Writable Data volume from the 23G90 APFS Data seed (DBRDISK1 packed disk, 4 GiB logical)
+# that the payload carries as scratch-data.img and DarwinBoot hands over through the
+# /chosen/memory-map/PackedRAMDisk placeholder. NativeRamBlock publishes it as a block device
+# whose APFS Data volume UUID is the one recorded here; native_owner_data_prepare mounts it on
+# /private/var. The owner boot manifest is required by the Data-mount patch: with
+# XNU_OWNER_BOOT_MANIFEST=1 the kernel publishes /chosen/boot-manifest-hash itself from the
+# verified owner root/SystemOS manifests, so the static bring-up hash in board.toml is removed.
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="01E07FE7-F325-4613-930E-11E258453677"
 
