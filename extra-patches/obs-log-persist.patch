@@ -1,6 +1,6 @@
 --- a/pexpert/arm/k70_formal_diag.c
 +++ b/pexpert/arm/k70_formal_diag.c
-@@ -39,6 +39,38 @@
+@@ -39,6 +39,105 @@
  #define BP_LOG_LINES    40
  #define BP_PANEL_LINES   6
  
@@ -22,40 +22,91 @@
 +#define K70_LOG_TEXT_BLOCKS 7
 +static char k70_text_ring[K70_TEXT_RING];
 +static volatile uint32_t k70_text_head;
++static volatile uint32_t k70_text_lock;
++static uint32_t k70_text_col;
 +static volatile uint32_t k70_log_started;
 +static volatile uint32_t k70_pid1_fatal_exit;
 +
++/* Dedicated UFS text-ring lock: held only for pure byte stores (no bp_refresh / no
++ * screen work), so ring writes never wait for framebuffer rendering. */
 +static void
-+k70_text_put(char c)
++k70_text_lock_take (void)
++{
++	uint32_t expected = 0;
++	if (__atomic_compare_exchange_n (&k70_text_lock, &expected, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
++	for (;;) {
++#if defined(__aarch64__)
++		__asm__ volatile ("yield" ::: "memory");
++#endif
++		expected = 0;
++		if (__atomic_compare_exchange_n (&k70_text_lock, &expected, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
++	}
++}
++
++static void
++k70_text_lock_give (void)
++{
++	__atomic_store_n (&k70_text_lock, 0u, __ATOMIC_RELEASE);
++}
++
++/* Caller holds k70_text_lock. Mirrors the console model: newline only ends a non-empty
++ * line, printable bytes wrap at BP_MAX_COLS. */
++static void
++k70_text_emit_locked (uint32_t *position, char c)
++{
++	uint32_t at;
++	if (c == 10) {
++		if (k70_text_col == 0u) return;
++		at = *position;
++		k70_text_ring[at % K70_TEXT_RING] = 10;
++		*position = at + 1u;
++		k70_text_col = 0u;
++		return;
++	}
++	if (c < 0x20 || c > 0x7e) return;
++	if (k70_text_col >= BP_MAX_COLS) {
++		at = *position;
++		k70_text_ring[at % K70_TEXT_RING] = 10;
++		*position = at + 1u;
++		k70_text_col = 0u;
++	}
++	at = *position;
++	k70_text_ring[at % K70_TEXT_RING] = c;
++	*position = at + 1u;
++	k70_text_col++;
++}
++
++static void
++k70_text_put (char c)
 +{
 +	uint32_t position;
-+	if (c == 10 || (c >= 0x20 && c <= 0x7e)) {
-+		position = __atomic_load_n(&k70_text_head, __ATOMIC_RELAXED);
-+		k70_text_ring[position % K70_TEXT_RING] = c;
-+		__atomic_store_n(&k70_text_head, position + 1u, __ATOMIC_RELEASE);
-+	}
++	if (!(c == 10 || (c >= 0x20 && c <= 0x7e))) return;
++	k70_text_lock_take ();
++	position = __atomic_load_n (&k70_text_head, __ATOMIC_RELAXED);
++	k70_text_emit_locked (&position, c);
++	__atomic_store_n (&k70_text_head, position, __ATOMIC_RELEASE);
++	k70_text_lock_give ();
++}
++
++static void
++k70_text_line (const char *s, unsigned int limit)
++{
++	uint32_t position;
++	unsigned int index;
++	if (s == NULL) return;
++	k70_text_lock_take ();
++	position = __atomic_load_n (&k70_text_head, __ATOMIC_RELAXED);
++	k70_text_emit_locked (&position, 10);
++	for (index = 0; index < limit && s[index] != 0; index++) k70_text_emit_locked (&position, s[index]);
++	k70_text_emit_locked (&position, 10);
++	__atomic_store_n (&k70_text_head, position, __ATOMIC_RELEASE);
++	k70_text_lock_give ();
 +}
 +
  /* Colours, 0x00RRGGBB. */
  #define BP_BLACK   0xFF000000u
  #define BP_WHITE   0xFFFFFFFFu
-@@ -422,6 +454,7 @@
- 	g_state.log_number[g_state.log_row] = g_state.log_count;
- 	g_state.log[g_state.log_row][0] = 0;
- 	g_state.line_dirty = 0;
-+	k70_text_put(10);
- }
- 
- static void
-@@ -441,6 +474,7 @@
- 	slot[length] = character;
- 	slot[length + 1u] = 0;
- 	g_state.line_dirty = 1;
-+	k70_text_put(character);
- }
- 
- /* ------------------------------------------------------------------------------- event handlers */
-@@ -746,8 +780,280 @@
+@@ -746,8 +845,282 @@
  	bp_out_dec(&out, code);
  	bp_copy(g_state.exit_line, line);
  	bp_refresh();
@@ -72,6 +123,7 @@
 +extern int native_ufs_log_write (uint64_t, uint32_t, const void *);
 +extern int native_ufs_log_sync (void);
 +extern volatile uint64_t native_ufs_block_reads;
++extern volatile unsigned k70_log_drop_count;
 +#define K70_LOG_MAGIC UINT64_C(0x3130474f4c30374b)   /* "K70LOG01" */
 +#define K70_LOG_VERSION 2u
 +#define K70_LOG_STATE_OFFSET 128u
@@ -80,7 +132,7 @@
 +#define K70_LOG_REASON_MAGIC 0x5237304bu             /* "K70R" in block0 at offset 608 */
 +#define K70_LOG_IO_OFFSET 632u
 +#define K70_LOG_IO_MAGIC 0x4f49374bu                 /* "K7IO" */
-+#define K70_LOG_IO_VERSION 1u
++#define K70_LOG_IO_VERSION 2u
 +#define K70_REBOOT_NONE 0u
 +#define K70_REBOOT_PID1_FATAL 1u
 +#define K70_REBOOT_IDLE 2u
@@ -220,6 +272,7 @@
 +	k70_log_put_u32 (k70_log_header_block, K70_LOG_IO_OFFSET + 4u, K70_LOG_IO_VERSION);
 +	k70_log_put_u32 (k70_log_header_block, K70_LOG_IO_OFFSET + 8u, (uint32_t)reads);
 +	k70_log_put_u32 (k70_log_header_block, K70_LOG_IO_OFFSET + 12u, (uint32_t)(reads >> 32));
++	k70_log_put_u32 (k70_log_header_block, K70_LOG_IO_OFFSET + 16u, (uint32_t)__atomic_load_n (&k70_log_drop_count, __ATOMIC_RELAXED));
 +	if (native_ufs_log_write (1, K70_LOG_TEXT_BLOCKS, k70_log_text_block)) {
 +		if (native_ufs_log_sync () && native_ufs_log_write (0, 1, k70_log_header_block) && native_ufs_log_sync ()) {
 +			k70_log_last_head = head;
@@ -338,7 +391,7 @@
  
  static unsigned char k70_observer_busy;
  void boot_progress_init(void) {
-@@ -756,6 +1062,7 @@
+@@ -756,14 +1129,13 @@
      __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
  }
  void boot_progress_start(void) {
@@ -346,3 +399,56 @@
      if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
      bp_impl_start();
      __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
+ }
+ void boot_progress_poll(void) {
+-    if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
+-    bp_impl_poll();
+-    __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
++    (void)bp_impl_poll;
+ }
+ void boot_progress_bind(uintptr_t base, unsigned width, unsigned height, unsigned stride, unsigned depth) {
+     if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
+@@ -771,11 +1143,15 @@
+     __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
+ }
+ void boot_progress_putc(char c) {
++    char ring_char = c;
++    if (ring_char == '\t') ring_char = ' ';
++    if (g_state.initialized && ring_char != '\r') k70_text_put(ring_char);
+     if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
+     bp_impl_putc(c);
+     __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
+ }
+ void boot_progress_stage(const char *s) {
++    if (s != NULL) k70_text_line(s, BP_MAX_COLS);
+     if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
+     bp_impl_stage(s);
+     __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
+@@ -816,18 +1192,18 @@
+  * touching LAST. Single busy critical section; no per-character public calls. */
+ void k70_obs_append(const char *line)
+ {
+-	if (!g_state.initialized) return;
++	if (!g_state.initialized || line == NULL) return;
++	/* Ring write first, under its own tiny lock: screen contention never loses UFS log lines. */
++	k70_text_line(line, BP_MAX_COLS);
+ 	if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) {
+ 		extern void k70_log_drop(void); k70_log_drop(); return;
+ 	}
+-	if (line != NULL) {
+-		bp_newline();
+-		for (unsigned i = 0; line[i] != 0 && i < BP_MAX_COLS; i++) {
+-			bp_character(line[i]);
+-		}
+-		bp_newline();
+-		bp_refresh();
+-	}
++	bp_newline();
++	for (unsigned i = 0; line[i] != 0 && i < BP_MAX_COLS; i++) {
++		bp_character(line[i]);
++	}
++	bp_newline();
++	bp_refresh();
+ 	__atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
+ }
+ 
