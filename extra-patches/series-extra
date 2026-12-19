@@ -16,3 +16,5 @@ obs-breadcrumb.patch
 obs-gate-locks.patch
 obs-gate-life.patch
 obs-log-persist.patch
+window-memory-excluded-ranges.patch
+window-outside-memory-adoption.patch

@@ -174,7 +174,7 @@ panic_screen = false
 # kt_fixed_zones=120 sizes the fixed kalloc zones (kalloc.c:463 TUNABLE). -no_slto_panic
 # keeps the SLTO check from panicking (startup.c:575). Both are memory/startup switches that
 # do not depend on board hardware, and the reference board passes them for this profile.
-kernel_args = ["-v", "serial=3", "debug=0x144", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "native-source-storage=1", "native-ufs-root=1", "vermeer-root-partition=unixnu", "log=1"]
+kernel_args = ["-v", "serial=3", "debug=0x144", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "native-source-storage=1", "native-ufs-root=1", "vermeer-root-partition=unixnu", "log=1", "memory-outside=1"]
 
 # The signed root-policy sidecar. build-sheng-source-storage.py assembles it from
 # scripts/policies/<build>/{OS,SystemOS} as a VROOTB01 container, and the payload step copies it
@@ -209,6 +209,17 @@ chip_id = "0x8150"
 # the low range. Raise it only together with a larger DTS memory node and a device-tree that
 # still describes one contiguous range.
 owned_memory_size = "0x10000000"
+# High-bank window with excluded ranges: with /chosen/darwinboot-memory-excluded present
+# DarwinBoot's window-auto sizes the window to the whole usable span above 4 GiB
+# (0x880000000..0xB00000000 on the 12 GiB vermeer, 10 GiB) and lists every gap / firmware
+# range inside it. The kernel side is window-memory-excluded-ranges.patch. The low 2 GiB
+# bank stays with XNU through owned_memory_outside_ranges and the matching
+# window-outside-memory-adoption.patch (boot arg memory-outside=1); its "kept" table holds
+# the stock splash/framebuffer region so the OS never adopts the live scanout.
+owned_memory_excluded_ranges = 64
+loader_inputs = true
+owned_memory_outside_ranges = 64
+owned_memory_outside_reserved = ["0xB8000000:0x2B00000"]
 unique_chip_id = "required"
 
 # No [adt] identity override: the OS profile supplies model iPad17,3, target-type J820 and
