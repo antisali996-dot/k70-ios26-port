@@ -1,0 +1,415 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -107,6 +107,8 @@
+ #include <kern/syscall_subr.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
++struct proc;
++extern int proc_pid(struct proc *);
+ #include <kern/thread_group.h>
+ #include <kern/ledger.h>
+ #include <kern/timer_queue.h>
+@@ -3870,6 +3872,373 @@
+  *	thread resumes, it will execute the continuation function
+  *	on a new kernel stack.
+  */
++
++/* K70 PID1 sleep breadcrumb: last wait per PID1 thread (tid+task). Producer
++ * writes ONLY preallocated scalars under one try-lock inside the existing
++ * thread_lock; no alloc/thread_call/format/render. A copy-out getter is called
++ * later by task.c's snapshot callback, which emits BC lines off-lock. Tail-call
++ * verified: thread_block/parameter B->thread_block_reason, so RA0 is upstream. */
++typedef struct {
++	volatile uint64_t seq;
++	uint64_t tid;
++	uint64_t task;
++	uint64_t event;
++	uint64_t caller0;
++	uint32_t hint;
++	uint32_t pad;
++} k70_bc_t;
++
++#define K70_BC_N 8
++static k70_bc_t   k70_bc[K70_BC_N];
++static volatile uint64_t k70_bc_seq;
++static volatile uint32_t k70_bc_busy;
++static volatile uint32_t k70_bc_drop;
++static volatile uint32_t k70_bc_overflow;
++
++void k70_bc_record(uint64_t tid, uint64_t task, uint64_t event,
++                   uint64_t caller0, uint32_t hint);
++
++void
++k70_bc_record(uint64_t tid, uint64_t task, uint64_t event,
++              uint64_t caller0, uint32_t hint)
++{
++	if (__atomic_test_and_set(&k70_bc_busy, __ATOMIC_ACQUIRE)) {
++		__atomic_add_fetch(&k70_bc_drop, 1, __ATOMIC_RELAXED);
++		return;
++	}
++	int slot = -1, empty = -1;
++	for (int i = 0; i < K70_BC_N; i++) {
++		if (k70_bc[i].seq != 0 && k70_bc[i].tid == tid && k70_bc[i].task == task) {
++			slot = i; break;
++		}
++		if (k70_bc[i].seq == 0 && empty < 0) empty = i;
++	}
++	if (slot < 0) slot = empty;
++	if (slot < 0) {
++		__atomic_add_fetch(&k70_bc_overflow, 1, __ATOMIC_RELAXED);
++		__atomic_clear(&k70_bc_busy, __ATOMIC_RELEASE);
++		return;
++	}
++	uint64_t sq = __atomic_add_fetch(&k70_bc_seq, 1, __ATOMIC_RELAXED);
++	k70_bc[slot].hint = hint;
++	k70_bc[slot].tid = tid;
++	k70_bc[slot].task = task;
++	k70_bc[slot].event = event;
++	k70_bc[slot].caller0 = caller0;
++	__atomic_store_n(&k70_bc[slot].seq, sq, __ATOMIC_RELEASE);
++	__atomic_clear(&k70_bc_busy, __ATOMIC_RELEASE);
++}
++
++/* Dump under the same try-lock as the producer to avoid torn records.
++ * Called off-lock from task.c's snapshot callback, in ordinary context.
++ * Emits BC lines through the existing observer append (no alloc here). */
++void k70_gate_dump(void);   /* K70 gate-wait table, defined below */
++void k70_bc_dump(void);
++void
++k70_bc_dump(void)
++{
++	extern void k70_obs_append(const char *line);
++	char ln[49];
++	k70_bc_t snap[K70_BC_N];
++	unsigned n = 0;
++	uint32_t drop, overflow;
++	if (__atomic_test_and_set(&k70_bc_busy, __ATOMIC_ACQUIRE)) {
++		k70_obs_append("BC BUSY");
++		return;
++	}
++	for (int i = 0; i < K70_BC_N; i++) {
++		if (k70_bc[i].seq == 0) continue;
++		snap[n++] = k70_bc[i];
++	}
++	drop = __atomic_load_n(&k70_bc_drop, __ATOMIC_RELAXED);
++	overflow = __atomic_load_n(&k70_bc_overflow, __ATOMIC_RELAXED);
++	__atomic_clear(&k70_bc_busy, __ATOMIC_RELEASE);
++
++	snprintf(ln, sizeof(ln), "BC drop=%u ovf=%u", drop, overflow);
++	k70_obs_append(ln);
++	for (unsigned i = 0; i < n; i++) {
++		k70_bc_t *e = &snap[i];
++		snprintf(ln, sizeof(ln), "BC tid=%llu h=%u",
++		    (unsigned long long)e->tid, e->hint); k70_obs_append(ln);
++		snprintf(ln, sizeof(ln), "BC t=%016llx E=%016llx",
++		    (unsigned long long)e->task, (unsigned long long)e->event); k70_obs_append(ln);
++		snprintf(ln, sizeof(ln), "BC C=%016llx",
++		    (unsigned long long)e->caller0); k70_obs_append(ln);
++	}
++	k70_gate_dump();
++	{ extern void k70_life_dump(void); k70_life_dump(); }
++}
++
++
++/* K70 gate-wait observation: independent 8-slot table. Each (task,tid) slot keeps
++ * separate wrapper and gate_wait field groups so wrapper->gate_wait->sleep cannot
++ * overwrite one another. Producer writes preallocated scalars under one try-lock;
++ * PID1 filter/tid/task/RA0 are captured by callers BEFORE the gate interlock.
++ * holder is stored as a value only (never dereferenced). Emitted from k70_bc_dump
++ * in ordinary context. */
++typedef struct {
++	volatile uint64_t seq;
++	uint64_t tid;
++	uint64_t task;
++	uint64_t w_lock;        /* wrapper: lock */
++	uint64_t w_gate;        /* wrapper: gate */
++	uint64_t w_action;      /* wrapper: lck_sleep_action */
++	uint64_t w_intr;        /* wrapper: interruptible */
++	uint64_t w_deadline;    /* wrapper: deadline */
++	uint64_t w_ra0;         /* wrapper: upstream caller */
++	uint64_t g_gate;        /* gate_wait: gate */
++	uint64_t g_state;       /* gate_wait: entry_state (raw) */
++	uint64_t g_holder;      /* gate_wait: entry_holder (value only) */
++	uint64_t g_intr;        /* gate_wait: interruptible */
++	uint64_t g_deadline;    /* gate_wait: deadline */
++	uint64_t g_ra0;         /* gate_wait: upstream caller */
++	uint32_t w_valid;
++	uint32_t g_valid;
++} k70_gate_rec_t;
++
++#define K70_GATE_N 8
++static k70_gate_rec_t k70_gate_tab[K70_GATE_N];
++static volatile uint64_t k70_gate_seq;
++static volatile uint32_t k70_gate_busy;
++static volatile uint32_t k70_gate_drop;
++
++void k70_gate_record_wrapper(uint64_t tid, uint64_t task, uint64_t lock,
++    uint64_t gate, uint64_t action, uint64_t intr, uint64_t deadline, uint64_t ra0);
++void k70_gate_record_wait(uint64_t tid, uint64_t task, uint64_t gate,
++    uint64_t state, uint64_t holder, uint64_t intr, uint64_t deadline, uint64_t ra0);
++void k70_gate_dump(void);
++bool k70_gate_holder_for(uint64_t task, uint64_t tid,
++    uint64_t *holder, uint64_t *gate, uint64_t *seq);
++
++static k70_gate_rec_t *
++k70_gate_slot(uint64_t tid, uint64_t task)
++{
++	for (int i = 0; i < K70_GATE_N; i++) {
++		if (k70_gate_tab[i].seq != 0 && k70_gate_tab[i].tid == tid &&
++		    k70_gate_tab[i].task == task) return &k70_gate_tab[i];
++	}
++	for (int i = 0; i < K70_GATE_N; i++) {
++		if (k70_gate_tab[i].seq == 0) return &k70_gate_tab[i];
++	}
++	return NULL;
++}
++
++void
++k70_gate_record_wrapper(uint64_t tid, uint64_t task, uint64_t lock,
++    uint64_t gate, uint64_t action, uint64_t intr, uint64_t deadline, uint64_t ra0)
++{
++	if (__atomic_test_and_set(&k70_gate_busy, __ATOMIC_ACQUIRE)) {
++		__atomic_add_fetch(&k70_gate_drop, 1, __ATOMIC_RELAXED); return;
++	}
++	k70_gate_rec_t *r = k70_gate_slot(tid, task);
++	if (r == NULL) {
++		__atomic_add_fetch(&k70_gate_drop, 1, __ATOMIC_RELAXED);
++		__atomic_clear(&k70_gate_busy, __ATOMIC_RELEASE); return;
++	}
++	r->tid = tid; r->task = task;
++	r->w_lock = lock; r->w_gate = gate; r->w_action = action;
++	r->w_intr = intr; r->w_deadline = deadline; r->w_ra0 = ra0;
++	r->w_valid = 1;
++	__atomic_store_n(&r->seq, __atomic_add_fetch(&k70_gate_seq, 1, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
++	__atomic_clear(&k70_gate_busy, __ATOMIC_RELEASE);
++}
++
++void
++k70_gate_record_wait(uint64_t tid, uint64_t task, uint64_t gate,
++    uint64_t state, uint64_t holder, uint64_t intr, uint64_t deadline, uint64_t ra0)
++{
++	if (__atomic_test_and_set(&k70_gate_busy, __ATOMIC_ACQUIRE)) {
++		__atomic_add_fetch(&k70_gate_drop, 1, __ATOMIC_RELAXED); return;
++	}
++	k70_gate_rec_t *r = k70_gate_slot(tid, task);
++	if (r == NULL) {
++		__atomic_add_fetch(&k70_gate_drop, 1, __ATOMIC_RELAXED);
++		__atomic_clear(&k70_gate_busy, __ATOMIC_RELEASE); return;
++	}
++	r->tid = tid; r->task = task;
++	r->g_gate = gate; r->g_state = state; r->g_holder = holder;
++	r->g_intr = intr; r->g_deadline = deadline; r->g_ra0 = ra0;
++	r->g_valid = 1;
++	__atomic_store_n(&r->seq, __atomic_add_fetch(&k70_gate_seq, 1, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
++	__atomic_clear(&k70_gate_busy, __ATOMIC_RELEASE);
++}
++
++void
++k70_gate_dump(void)
++{
++	extern void k70_obs_append(const char *line);
++	char ln[49];
++	k70_gate_rec_t snap[K70_GATE_N];
++	unsigned n = 0;
++	if (__atomic_test_and_set(&k70_gate_busy, __ATOMIC_ACQUIRE)) {
++		k70_obs_append("GT BUSY"); return;
++	}
++	for (int i = 0; i < K70_GATE_N; i++)
++		if (k70_gate_tab[i].seq != 0) snap[n++] = k70_gate_tab[i];
++	uint32_t drop = __atomic_load_n(&k70_gate_drop, __ATOMIC_RELAXED);
++	__atomic_clear(&k70_gate_busy, __ATOMIC_RELEASE);
++	snprintf(ln, sizeof(ln), "GT drop=%u n=%u", drop, n); k70_obs_append(ln);
++	for (unsigned i = 0; i < n; i++) {
++		k70_gate_rec_t *r = &snap[i];
++		snprintf(ln, sizeof(ln), "GT tid=%llu wv=%u gv=%u",
++		    (unsigned long long)r->tid, r->w_valid, r->g_valid); k70_obs_append(ln);
++		if (r->w_valid) {
++			snprintf(ln, sizeof(ln), "GT W L=%016llx G=%016llx",
++			    (unsigned long long)r->w_lock, (unsigned long long)r->w_gate); k70_obs_append(ln);
++			snprintf(ln, sizeof(ln), "GT W A=%llx I=%llx D=%llx",
++			    (unsigned long long)r->w_action, (unsigned long long)r->w_intr,
++			    (unsigned long long)r->w_deadline); k70_obs_append(ln);
++			snprintf(ln, sizeof(ln), "GT W C=%016llx",
++			    (unsigned long long)r->w_ra0); k70_obs_append(ln);
++		}
++		if (r->g_valid) {
++			snprintf(ln, sizeof(ln), "GT G=%016llx S=%016llx",
++			    (unsigned long long)r->g_gate, (unsigned long long)r->g_state); k70_obs_append(ln);
++			snprintf(ln, sizeof(ln), "GT H=%016llx I=%llx D=%llx",
++			    (unsigned long long)r->g_holder, (unsigned long long)r->g_intr,
++			    (unsigned long long)r->g_deadline); k70_obs_append(ln);
++			snprintf(ln, sizeof(ln), "GT G C=%016llx",
++			    (unsigned long long)r->g_ra0); k70_obs_append(ln);
++		}
++	}
++}
++
++/* Protected copy of the gate-wait record matching the given task/tid.
++ * Used by the task.c holder collector; pointers treated as scalar values. */
++bool
++k70_gate_holder_for(uint64_t task, uint64_t tid,
++    uint64_t *holder, uint64_t *gate, uint64_t *seq)
++{
++	bool found = false;
++	if (__atomic_test_and_set(&k70_gate_busy, __ATOMIC_ACQUIRE)) return false;
++	for (int i = 0; i < K70_GATE_N; i++) {
++		if (k70_gate_tab[i].seq != 0 && k70_gate_tab[i].g_valid &&
++		    k70_gate_tab[i].task == task && k70_gate_tab[i].tid == tid) {
++			*holder = k70_gate_tab[i].g_holder;
++			*gate = k70_gate_tab[i].g_gate;
++			*seq = k70_gate_tab[i].seq;
++			found = true;
++			break;
++		}
++	}
++	__atomic_clear(&k70_gate_busy, __ATOMIC_RELEASE);
++	return found;
++}
++
++
++/* K70 gate CLOSE/OPEN lifecycle (reviewed wrappers only). 128 slots; each gate
++ * keeps separate last_close/last_open groups so open cannot overwrite close and
++ * DONE cannot erase CALL. Producers write preallocated scalars under one try-lock.
++ * Emitted from k70_bc_dump in ordinary context, off all task/thread/gate locks. */
++typedef struct {
++	volatile uint64_t seq;
++	uint64_t gate;
++	uint64_t close_self; uint64_t close_tid; uint64_t close_caller;
++	uint64_t close_call_seq; uint64_t close_done_seq;
++	uint64_t open_self;  uint64_t open_tid;  uint64_t open_caller;
++	uint64_t open_call_seq; uint64_t open_done_seq;
++} k70_life_t;
++
++#define K70_LIFE_N 128
++static k70_life_t k70_life_tab[K70_LIFE_N];
++static volatile uint64_t k70_life_seq;
++static volatile uint32_t k70_life_busy;
++static volatile uint32_t k70_life_drop;
++static volatile uint32_t k70_life_evict;
++
++void k70_life_call(uint32_t is_open, uint64_t gate, uint64_t self,
++                   uint64_t tid, uint64_t caller);
++void k70_life_done(uint32_t is_open, uint64_t gate);
++void k70_life_dump(void);
++
++static k70_life_t *
++k70_life_slot(uint64_t gate)
++{
++	for (int i = 0; i < K70_LIFE_N; i++)
++		if (k70_life_tab[i].seq != 0 && k70_life_tab[i].gate == gate)
++			return &k70_life_tab[i];
++	for (int i = 0; i < K70_LIFE_N; i++)
++		if (k70_life_tab[i].seq == 0) return &k70_life_tab[i];
++	return NULL;
++}
++
++void
++k70_life_call(uint32_t is_open, uint64_t gate, uint64_t self,
++              uint64_t tid, uint64_t caller)
++{
++	if (__atomic_test_and_set(&k70_life_busy, __ATOMIC_ACQUIRE)) {
++		__atomic_add_fetch(&k70_life_drop, 1, __ATOMIC_RELAXED); return;
++	}
++	k70_life_t *r = k70_life_slot(gate);
++	if (r == NULL) {
++		__atomic_add_fetch(&k70_life_evict, 1, __ATOMIC_RELAXED);
++		__atomic_clear(&k70_life_busy, __ATOMIC_RELEASE); return;
++	}
++	if (r->seq == 0) { r->gate = gate; }
++	uint64_t sq = __atomic_add_fetch(&k70_life_seq, 1, __ATOMIC_RELAXED);
++	if (is_open) {
++		r->open_self = self; r->open_tid = tid; r->open_caller = caller;
++		r->open_call_seq = sq; r->open_done_seq = 0;
++	} else {
++		r->close_self = self; r->close_tid = tid; r->close_caller = caller;
++		r->close_call_seq = sq; r->close_done_seq = 0;
++	}
++	__atomic_store_n(&r->seq, sq, __ATOMIC_RELEASE);
++	__atomic_clear(&k70_life_busy, __ATOMIC_RELEASE);
++}
++
++void
++k70_life_done(uint32_t is_open, uint64_t gate)
++{
++	if (__atomic_test_and_set(&k70_life_busy, __ATOMIC_ACQUIRE)) {
++		__atomic_add_fetch(&k70_life_drop, 1, __ATOMIC_RELAXED); return;
++	}
++	k70_life_t *r = k70_life_slot(gate);
++	if (r != NULL) {
++		uint64_t sq = __atomic_add_fetch(&k70_life_seq, 1, __ATOMIC_RELAXED);
++		if (is_open) r->open_done_seq = sq; else r->close_done_seq = sq;
++		__atomic_store_n(&r->seq, sq, __ATOMIC_RELEASE);
++	}
++	__atomic_clear(&k70_life_busy, __ATOMIC_RELEASE);
++}
++
++void
++k70_life_dump(void)
++{
++	extern void k70_obs_append(const char *line);
++	char ln[49];
++	k70_life_t snap[K70_LIFE_N];
++	unsigned n = 0;
++	if (__atomic_test_and_set(&k70_life_busy, __ATOMIC_ACQUIRE)) {
++		k70_obs_append("LF BUSY"); return;
++	}
++	for (int i = 0; i < K70_LIFE_N; i++)
++		if (k70_life_tab[i].seq != 0) snap[n++] = k70_life_tab[i];
++	uint32_t drop = __atomic_load_n(&k70_life_drop, __ATOMIC_RELAXED);
++	uint32_t evict = __atomic_load_n(&k70_life_evict, __ATOMIC_RELAXED);
++	__atomic_clear(&k70_life_busy, __ATOMIC_RELEASE);
++	snprintf(ln, sizeof(ln), "LF CLOSE/OPEN_ONLY drop=%u ev=%u n=%u", drop, evict, n);
++	k70_obs_append(ln);
++	for (unsigned i = 0; i < n; i++) {
++		k70_life_t *r = &snap[i];
++		snprintf(ln, sizeof(ln), "LF G=%016llx", (unsigned long long)r->gate); k70_obs_append(ln);
++		if (r->close_call_seq) {
++			snprintf(ln, sizeof(ln), "LF C self=%016llx tid=%llu",
++			    (unsigned long long)r->close_self, (unsigned long long)r->close_tid); k70_obs_append(ln);
++			snprintf(ln, sizeof(ln), "LF C caller=%016llx cs=%llu ds=%llu",
++			    (unsigned long long)r->close_caller,
++			    (unsigned long long)r->close_call_seq, (unsigned long long)r->close_done_seq); k70_obs_append(ln);
++		}
++		if (r->open_call_seq) {
++			snprintf(ln, sizeof(ln), "LF O self=%016llx tid=%llu",
++			    (unsigned long long)r->open_self, (unsigned long long)r->open_tid); k70_obs_append(ln);
++			snprintf(ln, sizeof(ln), "LF O caller=%016llx cs=%llu ds=%llu",
++			    (unsigned long long)r->open_caller,
++			    (unsigned long long)r->open_call_seq, (unsigned long long)r->open_done_seq); k70_obs_append(ln);
++		}
++	}
++}
++
+ __mockable wait_result_t
+ thread_block_reason(
+ 	thread_continue_t       continuation,
+@@ -3880,6 +4249,12 @@
+ 	processor_t     processor;
+ 	thread_t        new_thread;
+ 	spl_t           s;
++	/* K70: PID1-only filter (read-only, before splsched). Tail-call wrappers
++	 * make RA0 the real upstream caller. */
++	void *k70_p = get_bsdthreadtask_info(self);
++	bool k70_watch = (k70_p != NULL && proc_pid(k70_p) == 1);
++	uint64_t k70_caller = (uint64_t)(uintptr_t)__builtin_return_address(0);
++	bool k70_checked = false;
+ 
+ 	s = splsched();
+ 
+@@ -3918,6 +4293,16 @@
+ 
+ 	do {
+ 		thread_lock(self);
++		if (!k70_checked) {
++			k70_checked = true;
++			if (k70_watch && (self->state & TH_WAIT) &&
++			    get_threadtask(self) != kernel_task) {
++				k70_bc_record((uint64_t)thread_tid(self),
++				    (uint64_t)(uintptr_t)get_threadtask(self),
++				    (uint64_t)(uintptr_t)self->wait_event,
++				    k70_caller, (uint32_t)self->block_hint);
++			}
++		}
+ 		new_thread = thread_select(self, processor, &reason);
+ 		thread_unlock(self);
+ 	} while (!thread_invoke(self, new_thread, reason));

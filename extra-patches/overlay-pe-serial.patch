@@ -1,0 +1,10 @@
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -14,6 +14,7 @@
+  * Please view doc/arm/arm_serial.md for an in-depth description of these drivers.
+  */
+ #include <kern/clock.h>
++#include "k70_formal_diag.c"
+ #include <kern/debug.h>
+ #include <libkern/OSBase.h>
+ #include <libkern/section_keywords.h>

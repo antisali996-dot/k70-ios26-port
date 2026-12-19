@@ -1,0 +1,14 @@
+diff --git a/scripts/unixnu/ipsw.py b/scripts/unixnu/ipsw.py
+--- a/scripts/unixnu/ipsw.py
++++ b/scripts/unixnu/ipsw.py
+@@ -123,6 +123,9 @@
+                         f'the board expects {c["version"]} ({c["build"]}) for {c["product"]}')
+         for item in m['BuildIdentities']:
+-            if (item['Info']['DeviceClass'] == c['device_class'] and item['Info']['RestoreBehavior'] == 'Erase'
++            # 23G90 ships five identities and the two Research ones carry no RestoreBehavior key at
++            # all, so the lookup has to tolerate its absence instead of KeyError-ing on the first one.
++            info = item.get('Info', {})
++            if (info.get('DeviceClass') == c['device_class'] and info.get('RestoreBehavior') == 'Erase'
+                     and int(item['ApChipID'], 16) == c['chip_id'] and int(item['ApBoardID'], 16) == c['board_id']):
+                 return item
+         raise Error(f'no Erase build identity for {c["device_class"]} in this IPSW')

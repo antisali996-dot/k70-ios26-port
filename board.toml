@@ -1,0 +1,299 @@
+schema_version = 2
+
+[board]
+name = "vermeer"
+soc = "SM8550"
+soc_source = "sm8550"
+os_profile = "ios-26.6.2-23G90-iphone18_3"
+description = "Redmi K70"
+kit = "vermeer"
+example = false
+
+[components]
+# ShengUfs is the UFS driver, taken from this board's pin in feeds.toml: a fork that selects
+# the root partition by name instead of compiling in "userdata". It is what publishes the
+# IOMedia that IOFindBSDRoot waits for. Without it the kernel reaches bsd_init, brings up APFS
+# and then panics with "Failed to mount root device" because nothing publishes a block device.
+#
+# GPU support is deferred to the gpu stage: Adreno740/AdrenoMetal need the board's ZAP firmware,
+# GMU votes and GPU SMMU inputs, none of which are imported yet. The defconfig keeps
+# CONFIG_XNU_NATIVE_ADRENO off so the kernel does not link an archive this tree cannot build.
+# RamBlock rides along because the arm64e source-storage runtime compiles
+# drivers/RamBlock/NativeRamBlock.cpp into its deferred archive unconditionally: that is the
+# Data-disk class SourceStorage registers third, behind the adapter and the UFS service. Its
+# source is only reachable in the tree when the component is selected, because tree.py links
+# tree/drivers/<name> for selected components alone; with RamBlock missing the build stopped
+# at "clang: error: no such file or directory: .../tree/drivers/RamBlock/NativeRamBlock.cpp",
+# right after the NativeUfs ambiguity was fixed. The standalone archive entry the plan
+# requires is in [kernel.archives]; at link time its members are not pulled, because the
+# .late.o inside libShengSourceStorage.a (mod_init stripped, sub_I globalized) already
+# defines the class and the deferred registration runs it from SourceStorage.
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "ShengUfs", "RamBlock"]
+
+# The target image is the one the selected OS profile qualifies: iOS 26.6.2 build 23G90
+# for iPhone18,3 (v57ap). The profile's prelink pins (kernelcache digest, AMFI initializer address),
+# its root volume UUIDs and its trust-cache inputs all describe that product, so
+# overriding the image here would invalidate every one of them: the prelink step stops
+# with "the kernelcache of this IPSW does not match the pin". No [ipsw] table, so the
+# profile's url, product, device_class, chip_id and fetch list apply.
+#
+# Consequence to keep in mind: the ADT identity comes from the profile too (iPad17,3 /
+# J820 / J820AP). This board runs that image, it does not impersonate an iPhone.
+
+[kernel]
+defconfig = "vermeer_defconfig"
+archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "component:SoftwareAES", "build-software-aes-bindings.py", "build-libpthread-kernel.py", "component:AppleKeyStoreState", "component:ShengUfs", "component:RamBlock", "build-fileset-release-reference.py --tree . --lto"]
+# Arrays replace the profile lists; keep arch, soc, os and device in order.
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8550.config", "os:configs/ipados.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+
+[userdata]
+# Measured on the phone 2026-11-09: /dev/block/by-name/userdata -> sda29, 512-byte
+# sectors, start 20562432, size 906909184. In 4096-byte LBAs that is first 2570304 and
+# last 115933951 (113363648 LBAs, 432.4 GiB).
+first_lba = 2570304
+last_lba = 115933951
+lba_bytes = 4096
+
+# roots replace the profile array. The profile ships 31; this board extends them with the
+# USB device and host stacks, and the profile's prelink-regression policy is written
+# against that full set. With the 31 roots the
+# prelink stubbed one AppleM2ScalerCSCDriver reference that the policy allows 0 of, so the
+# reference list is used here too. The two leading "!" entries exclude components the native
+# kernel provides itself.
+[kernel.prelink]
+roots = [
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.driver.AppleARMPlatform",
+  "com.apple.driver.AppleARMWatchdogTimer",
+  "com.apple.driver.AppleAudioClockLibs",
+  "com.apple.driver.AppleEffaceableStorage",
+  "com.apple.driver.AppleIISController",
+  "com.apple.driver.AppleM2ScalerCSCDriver",
+  "com.apple.driver.AppleMobileFileIntegrity",
+  "com.apple.driver.ApplePMGR",
+  "com.apple.driver.IODARTFamily",
+  "com.apple.filesystems.apfs",
+  "com.apple.iokit.CoreAnalyticsFamily",
+  "com.apple.iokit.IOAVFamily",
+  "com.apple.iokit.IOAudio2Family",
+  "com.apple.iokit.IOCECFamily",
+  "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "com.apple.iokit.IOGPUFamily",
+  "com.apple.iokit.IOHDCPFamily",
+  "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOReportFamily",
+  "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+  "com.apple.iokit.IOStorageFamily",
+  "com.apple.iokit.IOSurface",
+  "com.apple.kec.Libm",
+  "com.apple.kec.corecrypto",
+  "com.apple.kext.AppleMatch",
+  "com.apple.kext.CoreTrust",
+  "com.apple.security.AppleImage4",
+  "com.apple.security.sandbox",
+  "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOHIDEventDriver",
+  "com.apple.iokit.IOUSBDeviceFamily",
+  "com.apple.driver.AppleUSBXDCI",
+  "com.apple.driver.AppleUSBDeviceMux",
+  "com.apple.iokit.IOUSBHostFamily",
+  "com.apple.driver.usb.AppleUSBXHCI",
+  "com.apple.driver.usb.AppleUSBHub",
+  "com.apple.driver.usb.AppleUSBHostCompositeDevice",
+  "com.apple.driver.usb.IOUSBHostHIDDevice",
+  "com.apple.iokit.IOUSBMassStorageDriver",
+  "com.apple.iokit.IOSCSIArchitectureModelFamily",
+  "com.apple.iokit.IOSCSIBlockCommandsDevice",
+  "!com.apple.driver.AppleOnboardSerial",
+  "!com.apple.driver.AppleSMC",
+]
+
+[device_tree]
+source = "device:dts/vermeer.dts"
+include_dirs = ["soc:dts"]
+
+[firmware]
+preflight = ["scripts/prepare-vermeer-firmware-dtb.py"]
+config = "vermeer"
+dsc = "Platforms/Xiaomi/vermeerPkg/vermeer.dsc"
+fd = "Build/vermeerPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+submodules = ["Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI", "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
+patches = ["Resources/MuPatches/Gic-Spurious.patch"]
+packages = ["{uefi}", "{uefi}/Platforms/Xiaomi", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}", "{uefi}/Common/Mu", "{uefi}/Common/Mu_OEM_Sample", "{uefi}/Silicon/Qualcomm", "{uefi}/Silicon/Silicium", "{uefi}/Silicium-ACPI", "{uefi}/Silicium-ACPI/Platforms/Xiaomi", "{uefi}/Silicium-ACPI/Silicon/Qualcomm"]
+
+[firmware.defines]
+ENABLE_SECUREBOOT = "1"
+DEVICE_MODEL = "vermeer"
+MEMORY_PROTECTION = "TRUE"
+BUILDID_STRING = "vermeer-research"
+
+[bootimg]
+dtb = "build/vermeer/vermeer.dtb"
+# No dtb_node: the boot image device tree is the stock ABL blob copied by the preflight,
+# and that blob already carries /reserved-memory/splash_region as
+# <0 0xb8000000 0 0x2b00000> with the label cont_splash_region. A dtb_node here made the
+# pack step fail with "Error at 'splash_region': FDT_ERR_EXISTS", because the pack step
+# creates the node before writing its properties.
+
+[payload]
+volume = "VERMEER"
+# 192 MiB, matching the reference SM8550 board. A community vermeer port reports that this
+# K70 refuses a ~198 MB fastboot boot image part-way through the transfer ("Device sent unknown
+# status code") and uses 64 MiB instead; that is unverified here. If the first `fastboot boot`
+# fails during the transfer rather than in the firmware, lower this together with the same
+# report's notes and rebuild.
+size_mib = 128
+loader = "firmware"
+title = "UniXNU"
+# The stage-3 probe answered its question: with entry_probe_reset_delay = 30 the phone
+# showed the entry colour bands and then reset by itself, which only that probe does and
+# only after the MMU is enabled. The core therefore reaches past arm_vm_init with the boot
+# page tables in place, so the probe is gone and the panic screen takes the code cave back.
+#
+# The two share one cave: the probe writes stage code into the zero padding after the kernel
+# entry and the panic screen is assembled after the last probe cave under a fixed
+# PANIC_CAVE_END, so enabling both overflowed it (panic screen is 0xa2f bytes at
+# 0xfffffff00aeed620, the padding ends at 0xfffffff00aeedff0). One diagnostic per run.
+panic_screen = false
+# use_contiguous_hint=0 turns off the contiguous-entry hint in the boot page tables.
+#
+# arm_vm_init.c:1070 only sets ARM_PTE_HINT in ptmp when use_contiguous_hint is true, and the
+# two asserts right below it assume the hint semantics of 16 KiB granules. This port runs
+# 4 KiB kernel pages (--four-k-page-tables) with native-4k-block-split.patch, which pre-fills
+# the L3 entries of a split 2 MiB block so the kext headers sharing it stay mapped. Those
+# pre-filled entries carry no hint, and with the hint enabled the prelink reported:
+#
+#   arm_vm_init.c:1113 HINTMISMATCH kva=1 i=400
+#   va=fffffff007190000 ppte=0000000e7f90683 ptmp=0000000e7f90683
+#
+# PE_parse_boot_argn("use_contiguous_hint", ...) reads this switch (arm_vm_init.c:2077), and
+# the reference board passes the same argument for the same profile. Without the hint the
+# branch and both asserts are skipped, which is the state a 4 KiB mapping is defined to have.
+#
+# kt_fixed_zones=120 sizes the fixed kalloc zones (kalloc.c:463 TUNABLE). -no_slto_panic
+# keeps the SLTO check from panicking (startup.c:575). Both are memory/startup switches that
+# do not depend on board hardware, and the reference board passes them for this profile.
+kernel_args = ["-v", "serial=3", "debug=0x144", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "native-source-storage=1", "native-ufs-root=1", "vermeer-root-partition=unixnu"]
+
+# The signed root-policy sidecar. build-sheng-source-storage.py assembles it from
+# scripts/policies/<build>/{OS,SystemOS} as a VROOTB01 container, and the payload step copies it
+# next to the kernel as kernel.macho.vroot. DarwinBoot validates that header again, places the
+# bytes in the kernel window and writes {physical, length} into the ADT's
+# /chosen/memory-map/RootPolicies placeholder, which only exists when this key is set.
+#
+# NativeUfs cannot start without it. native_source_root_policies_load() reads the placeholder,
+# copies the container into kernel memory, marks it read-only, and verifies every envelope
+# against the 395-byte owner anchor that the same build compiles in as verified_root_key. A
+# missing placeholder or a failed signature is a panic, not a soft failure, so the bundle and
+# the kernel are built together and must not be swapped independently.
+root_policies = "m4-root/root-policies.bin"
+
+[payload.adt]
+# Required: the ADT generator reads this key of [payload.adt], not the profile's [ipsw] table.
+# 0x8142 is the ApChipID the profile's restore image reports for iPad17,3 (profile chip_id
+# 33090), which is also what the reference board states for this profile.
+chip_id = "0x8150"
+# DarwinBoot reserves one contiguous conventional-memory run of this size and places the
+# kernel window inside it. The value must stay inside the DRAM the ADT declares, which is one
+# contiguous range: the DTS memory node gives 0x80000000 + 0x80000000 (2 GiB), and the ADT can
+# only describe that single range.
+#
+# With 0x130000000 (4.75 GiB) no low run is large enough, so DarwinBoot took the window from
+# the 8 GiB bank at 0xA00000000 instead. The kernel then entered at physical 0x8C0190000 and
+# panicked in arm_vm_init.c:1107 (!l2va_active || ...): x1 was the PTE 0x00000008c0190683 for
+# that address, outside the 2 GiB the ADT claims. VermeerBootMemoryDxe's own
+# "ADD_BELOW SIZE_4GB - stay inside what the MMU setup maps" is the same boundary.
+#
+# 256 MiB is DarwinBoot's default and holds this image, the ADT and boot_args while fitting in
+# the low range. Raise it only together with a larger DTS memory node and a device-tree that
+# still describes one contiguous range.
+owned_memory_size = "0x10000000"
+unique_chip_id = "required"
+
+# No [adt] identity override: the OS profile supplies model iPad17,3, target-type J820 and
+# compatible J820AP, matching the restore image its prelink pins were qualified against.
+
+# The board reports a virtual platform, because it has no Apple PMGR and no SEP.
+#
+# AMFI looks for an ApplePMGRNub while it initialises and panics with the message this board
+# hit at ConfigurationSettings.cpp:392:
+#
+#   "AMFI: No PMGR\n" @ConfigurationSettings.cpp:392
+#
+# payload.py states the same rule when it inspects a native-root boot: a device tree that
+# declares vmm-present has no PMGR for AMFI to wait for, so it needs no PMGR stand-in. The
+# firmware runs with VERMEER_VENDOR_HW = 0 and loads no vendor PMIC/RPMh stack, so there is
+# no PMGR to publish. The reference board declares the same flag for this reason.
+[adt.defaults.u32]
+vmm-present = 1
+
+# This SoC has no CTRR, so kernel text stays writable by hardware and XNU has to be told.
+# iBoot writes this property on Apple SoCs; ml_unsafe_kernel_text_init()
+# (osfmk/arm64/machine_routines.c:3385) reads it from /chosen under the same STARTUP TUNABLES
+# rank and, when it is absent, leaves _unsafe_kernel_text_initialized false. The first reader
+# then asserts, and the assert fires through the brk trap handler:
+#
+#   machine_routines.c:3379 Assertion failed: _unsafe_kernel_text_initialized
+#
+# On this boot that reader is dtrace_sdt_probes_restricted() (bsd/dev/dtrace/dtrace_subr.c:456),
+# called by sdt_init() (bsd/dev/dtrace/sdt.c:698) from bsd_init. The value 0 means "CTRR not to
+# be enabled", which also sends the CTRR POST test (platform_tests.c:1570) and the FBT probe
+# check (dtrace_subr.c:442) down their disabled branches. The reference board declares the same
+# property for the same reason.
+[adt.chosen.u32]
+kernel-ctrr-to-be-enabled = 0
+
+# A bring-up boot-set identity, so launchd's mount phase has something to check.
+#
+# Launchd runs /sbin/mount and the child exits 66 when the kernel has published no
+# /chosen/boot-manifest-hash. The kernel logs the reason before that: AppleARMSFRManifest looks
+# for /chosen/boot-object-manifests, then /chosen/secure-boot-hashes inside it, then the
+# boot-manifest-hash key, and with none of them present it reports
+#
+#   AppleARMSFRManifest: Error: Failed to open reg-entry /chosen/secure-boot-hashes
+#   AppleARMSFRManifest: Error: Failed to find entry /chosen/iBoot
+#   AppleARMSFRManifest: Error: Failed to publish sfr manifest
+#
+# Those errors are non-fatal - the boot reaches IOKit, APFS and the root-device lookup with
+# them on screen - so this property does not affect reaching a root device. It matters one
+# stage later. Two other boards on this kernel hit exactly this: marble's launchd mount phase
+# exited 66 with "failed to get boot-manifest-hash", and sirius passed mount-phase-1 and
+# mount-phase-2 and reported "Early boot complete" only after supplying the value.
+#
+# The value is a development-only bring-up identity, the SHA-384 of "VermeerBringup.BootSet.v1"
+# with its NUL, exactly as marble uses SHA-384 of "MarbleBringup.BootSet.v1\0" and sirius uses
+# "UkeBringup.BootSet.v1\0". It is opaque material that lets the mount phase see a stable boot
+# set; it is not an owner signature and it authenticates nothing. The verified paths stay
+# fail-closed, and this is the reason the property is documented here rather than silently
+# generated: whoever reads the record must see that this board's root is unauthenticated.
+[adt.chosen.bytes]
+boot-manifest-hash = "811d0a8bc9773098800a583abdf20cdfb481c8ffe0ef6474b5a71807b58022fea06a54f7c9a1e82d7b6dc7fd1fc4106f"
+
+# The profile's prelink-regression policy is suspended for this board.
+#
+# The policy was authored against a kernel that carries the display stack: its
+# required_original_branches name IOMobileFramebufferLegacy's constructor and
+# IOHIDDevice::handleOpen, and its stubbed table lists every gap that build left. This
+# board runs with VERMEER_VENDOR_HW = 0 and no display driver, so the prelink necessarily
+# stubs components that only the legacy-display archive satisfies: AppleM2ScalerCSCDriver
+# ends up with one stub at original 0xfffffe000ad94128, which the policy allows 0 of.
+#
+# Providing that archive means importing the reference board's kernel-side display
+# integration (build-gop-legacy-display-27.py plus kits/sheng/*.cpp, the three arm64e ABI
+# fixtures and the NativeGOPPresenter/NativeHID components), which is the display stage's
+# work and is recorded as such. Until then the gate cannot pass on this board, so the key
+# is removed here instead of being loosened: the stub count stays visible in
+# kernel/kernel.macho.json and in the display area of porting.toml.
+# 23G90 carries no kernel.prelink.regression_policy, so nothing has to be removed here.
+# The override block stays visible in case a future profile ships one that this board
+# cannot satisfy yet (display archive absent). Kept empty on purpose so
+# the block stays visible if a future profile needs the same treatment.
+[os_overrides."ipados-26.5.2-23F84"]
+remove = []
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ipados-26.5.2-23F84" = "vermeer_defconfig"

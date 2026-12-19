@@ -1,0 +1,31 @@
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -360,6 +360,8 @@
+ 	arm_slide_rebase_and_sign_image();
+ 
+ 	arm_static_if_init(args);
++	extern void k70_formal_c_entry(void *);
++	k70_formal_c_entry(args);
+ 
+ 	/* If kernel integrity is supported, use a constant copy of the boot args. */
+ 	const_boot_args = *args;
+@@ -377,6 +379,8 @@
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
++	extern void k70_formal_early(void *);
++	k70_formal_early(args);
+ 	boot_progress_init();
+ 
+ #if __arm64__
+@@ -584,6 +588,10 @@
+ 	boot_progress_stage("arm_vm_init enter");
+ 	arm_vm_init(xmaxmem, args);
+ 	boot_progress_stage("arm_vm_init returned");
++	extern void k70_formal_after_vm(void);
++	k70_formal_after_vm();
++	extern void k70_formal_restore_vbar(void);
++	k70_formal_restore_vbar();
+ 
+ 	if (debug_boot_arg) {
+ 		patch_low_glo();

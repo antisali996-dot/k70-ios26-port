@@ -1,0 +1,39 @@
+--- a/osfmk/kern/boot_progress.h
++++ b/osfmk/kern/boot_progress.h
+@@ -16,6 +16,7 @@
+ void boot_progress_critical_exit(int, char *, unsigned long);
+ void boot_progress_process_stage(int, const char *, const char *);
+ void boot_progress_exit(int, const char *, int, unsigned, uint64_t);
++void k70_obs_append(const char *line);
+ #else
+ #define boot_progress_init() ((void)0)
+ #define boot_progress_start() ((void)0)
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2043,6 +2043,26 @@
+ 	task_t task = proc_task(p);
+ 
+ 
++	if (proc_getpid(p) == 1) {
++		static uint32_t px_seq;
++		char line[49];
++		uint32_t n = __atomic_add_fetch(&px_seq, 1U, __ATOMIC_RELAXED);
++		unsigned is_init = (unsigned)(p == initproc);
++		unsigned shadow = (unsigned)(!!(os_atomic_load(&p->p_refcount, relaxed) & P_REF_SHADOW));
++		uintptr_t caller = (uintptr_t)__builtin_return_address(0);
++		snprintf(line, sizeof(line), "PX#%u i=%u s=%u rv=%x",
++		    n, is_init, shadow, (unsigned)rv);
++		k70_obs_append(line);
++		snprintf(line, sizeof(line), "PX#%u p=%016llx",
++		    n, (unsigned long long)(uintptr_t)p);
++		k70_obs_append(line);
++		snprintf(line, sizeof(line), "PX#%u t=%016llx",
++		    n, (unsigned long long)(uintptr_t)task);
++		k70_obs_append(line);
++		snprintf(line, sizeof(line), "PX#%u c=%016llx",
++		    n, (unsigned long long)caller);
++		k70_obs_append(line);
++	}
+ 	boot_progress_exit(proc_getpid(p),p->p_name,rv,
+ 	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+ 	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);

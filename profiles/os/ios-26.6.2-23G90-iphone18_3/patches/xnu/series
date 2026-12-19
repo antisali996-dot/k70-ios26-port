@@ -1,0 +1,7 @@
+# OS patch paths for xnu-12377.121.6, one per line in application order.
+arch:../../../patches/xnu-12377/zzz-boot-progress.patch
+# The 23G90 kernelcache is a RELEASE build, so its vm_kernel_addrhide() returns 0
+# for a non-slid address. The prelink binds donor kext call sites to that entry, so
+# this DEVELOPMENT native kernel has to keep the same contract. Plain relative
+# entries resolve next to this file (patches/xnu/).
+zzz-addrhide-release-semantics.patch

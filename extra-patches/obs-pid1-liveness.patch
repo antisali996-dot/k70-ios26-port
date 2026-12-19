@@ -1,0 +1,53 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1420,7 +1420,16 @@
+ 		// Can only ever be set by launchd, and only once at boot
+ 		return EPERM;
+ 	}
+-	return sysctl_handle_int(oidp, &initproc_spawned, 0, req);
++	{
++		int k70_e = sysctl_handle_int(oidp, &initproc_spawned, 0, req);
++		if (k70_e == 0 && req->newptr != 0) {
++			char k70_line[49];
++			snprintf(k70_line, sizeof(k70_line), "MN pid=%d v=%d",
++			    proc_getpid(req->p), initproc_spawned);
++			k70_obs_append(k70_line);
++		}
++		return k70_e;
++	}
+ }
+ 
+ SYSCTL_PROC(_kern, OID_AUTO, initproc_spawned,
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -20,6 +20,7 @@
+ #include <sys/kern_debug.h>
+ #include <sys/vm.h>
+ #include <sys/proc_internal.h>
++#include <kern/boot_progress.h>
+ #include <sys/syscall.h>
+ #include <sys/systm.h>
+ #include <sys/user.h>
+@@ -101,6 +102,22 @@
+ 	uthread_reset_proc_refcount(uthread);
+ 
+ 	code = arm_get_syscall_number(state);
++	{
++		static volatile uint32_t k70_ue_done;
++		if (!__atomic_load_n(&k70_ue_done, __ATOMIC_RELAXED) &&
++		    pid > 1 && (proc_ppid(current_proc()) == 1) &&
++		    (current_proc()->p_flag & P_EXEC) &&
++		    !(os_atomic_load(&current_proc()->p_refcount, relaxed) & P_REF_SHADOW) &&
++		    !__atomic_test_and_set(&k70_ue_done, __ATOMIC_ACQ_REL)) {
++			char k70_line[49];
++			snprintf(k70_line, sizeof(k70_line), "UE pid=%d pp=1 sc=%u",
++			    pid, (unsigned)code);
++			k70_obs_append(k70_line);
++			snprintf(k70_line, sizeof(k70_line), "UE name=%.20s",
++			    current_proc()->p_name);
++			k70_obs_append(k70_line);
++		}
++	}
+ 
+ #define unix_syscall_kprintf(x...)      /* kprintf("unix_syscall: " x) */
+ 

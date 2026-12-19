@@ -1,0 +1,20 @@
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+index 8f9d3cf..2991ed8 100644
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -182,9 +182,13 @@ if [ -d "$CRYPTO_OBJECT_DIR" ]; then
+ fi
+ if [ "$CRYPTO_BOOTSTRAP_MODE" = prelinked ]; then
+   # The original component must initialize through real OSKext startup.
+-  # Only this source-provider entry is omitted; no POST or missing-provider
+-  # failure is suppressed, and no replacement crypto callbacks are supplied.
++  # Omit the source-provider hook on BOTH sides: prng_random.o defines the
++  # glue and OSKext.cpo calls it under the same XNU_SOURCE_CORECRYPTO14 guard.
++  # With the glue gone, OSKext::start falls through to the real startfunc for
++  # the original corecrypto, which is the prelinked contract. No POST or
++  # missing-provider failure is suppressed; no replacement callbacks supplied.
+   EXTRA_MAKE_ARGS+=("prng_random.o_CFLAGS_ADD=-UXNU_SOURCE_CORECRYPTO14")
++  EXTRA_MAKE_ARGS+=("OSKext.cpo_CFLAGS_ADD=-UXNU_SOURCE_CORECRYPTO14")
+ else
+   EXTRA_MAKE_ARGS+=("prng_random.o_CFLAGS_ADD=")
+ fi

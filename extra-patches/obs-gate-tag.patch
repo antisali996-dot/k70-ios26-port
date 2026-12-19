@@ -1,0 +1,45 @@
+--- a/osfmk/kern/locks.c
++++ b/osfmk/kern/locks.c
+@@ -2406,7 +2406,41 @@
+ static void
+ gate_verify_tag_panic(gate_t *gate)
+ {
+-	panic("Gate used is invalid. gate %p data %lx turnstile %p refs %d flags %x ", gate, gate->gt_data, gate->gt_turnstile, gate->gt_refs, gate->gt_flags);
++	extern vm_size_t ml_nofault_copy(vm_offset_t, vm_offset_t, vm_size_t);
++	/* K70 one-shot observation: fixed-width short lines so the 60-column
++	 * boot observer shows every field. Keep the original tag check/path. */
++	uint64_t raw[3] = {0, 0, 0};
++	vm_size_t copied = ml_nofault_copy((vm_offset_t)(uintptr_t)gate,
++	    (vm_offset_t)(uintptr_t)raw, sizeof(raw));
++	uint32_t fl = (uint32_t)raw[2];
++	uint32_t refs = fl & 0xffffU;
++	uint32_t type = (fl >> 17) & 3U;   /* gt_refs:16, gt_alloc:1, gt_type:2 */
++	void *ra0 = __builtin_return_address(0);
++
++	panic("Gate used is invalid.\n"
++	    "GATE: 0x%016llx\n"
++	    "COPY: %d\n"
++	    "DATA: 0x%016llx\n"
++	    "TURN: 0x%016llx\n"
++	    "FLAG: %08x\n"
++	    "REFS: %u\n"
++	    "TYPE: %u (snapshot)\n"
++	    "CPU:  %d\n"
++	    "THRD: 0x%016llx\n"
++	    "CALL: 0x%016llx\n"
++	    "LAYOUT: sz=%u al=%u d=%u t=%u f=%u\n",
++	    (unsigned long long)(uintptr_t)gate,
++	    (int)copied,
++	    (unsigned long long)raw[0],
++	    (unsigned long long)raw[1],
++	    fl, refs, type,
++	    cpu_number(),
++	    (unsigned long long)(uintptr_t)current_thread(),
++	    (unsigned long long)(uintptr_t)ra0,
++	    (unsigned)sizeof(gate_t), (unsigned)__alignof__(gate_t),
++	    (unsigned)offsetof(gate_t, gt_data),
++	    (unsigned)offsetof(gate_t, gt_turnstile),
++	    (unsigned)offsetof(gate_t, gt_flags));
+ }
+ 
+ __abortlike

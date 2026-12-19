@@ -1,0 +1,446 @@
+name: k70-ios26-policies
+
+# M2 precondition: prove that the donor IPSW can be unwrapped and that the 23G90
+# root policies can be generated from it, WITHOUT compiling the kernel.
+#
+# Why this step exists on its own:
+#   board.toml [kernel] archives contains "component:ShengUfs", and
+#   build-arm-driver.py:25 routes ShengUfs + arm64e unconditionally to
+#   build-sheng-source-storage.py, which refuses to start without
+#   build/verified-root-23G90/ or scripts/policies/*23G90. No shipped policy set
+#   matches 23G90, so the owner-signed policies must be produced first.
+#
+# Disk is the constraint, not CPU: the decrypted images are 9.76 GiB + 5.26 GiB.
+# This job frees the IPSW cache between phases and reports df before each one.
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_local_ipsw:
+        description: >-
+          Download the whole 11.48 GB IPSW and verify its SHA-256 first, then let unixnu read
+          it locally. Only needed if the HTTP-range transport to Apple's CDN keeps failing.
+        type: boolean
+        default: false
+
+env:
+  # 2026-11-10: introduces scripts/make-root-policies.py.
+  # Diffed against the previous pin 95ad7812: components.toml unchanged, and the
+  # profiles/payload/kernel changes are all additive for this board.
+  UNIXNU_PIN:    18ff86afcb26764c80d18e76bc3189da05a18371
+  PROFILE_DIR:   ios-26.6.2-23G90-iphone18_3
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  policies:
+    runs-on: macos-26
+    timeout-minutes: 300
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Report the disk before anything is downloaded
+        shell: bash {0}
+        run: |
+          set +e
+          df -h / "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          echo "--- largest writable volumes ---"
+          df -h | sort -k4 -h | tail -5
+          exit 0
+
+      - name: Checkout UniXNU at the pinned commit, with submodules
+        run: |
+          set -euo pipefail
+          git init -q UniXNU
+          git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C UniXNU fetch -q --depth 1 origin "$UNIXNU_PIN"
+          git -C UniXNU checkout -q FETCH_HEAD
+          test "$(git -C UniXNU rev-parse HEAD)" = "$UNIXNU_PIN" || { echo "not at pin"; exit 1; }
+          # The kernel submodules are not needed for this step; only the ipsw module's deps.
+          # make-root-policies.py runs kits/VerifiedRoot/tests/check.py to build the host
+          # verifier, so that submodule is required too (it has no submodules of its own).
+          git -C UniXNU submodule update -q --init --depth 1 drivers/DarwinBoot kits/VerifiedRoot
+          echo "UniXNU: $(git -C UniXNU rev-parse HEAD)"
+          ls -l UniXNU/scripts/make-root-policies.py
+
+      - name: Patch ipsw.py so a BuildIdentity without RestoreBehavior does not abort the unwrap
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          # 23G90's BuildManifest.plist has five identities and the two "Research Customer" ones
+          # carry no RestoreBehavior key at all. ipsw.py indexes it directly, so the very first
+          # iteration raises KeyError. Upstream has the same line on main; nothing else changes.
+          PATCH="$GITHUB_WORKSPACE/patches/upstream/ipsw-identity-optional-restorebehavior.patch"
+          test -f "$PATCH" || { echo "patch missing: $PATCH"; exit 1; }
+          git apply --check "$PATCH"
+          git apply "$PATCH"
+          echo "--- applied ---"
+          sed -n '119,132p' scripts/unixnu/ipsw.py
+          echo
+          echo "--- the manifest this board actually ships ---"
+          python3 - <<"PY"
+          import plistlib, sys
+          # printed later by the unwrap step; here we only show the shape we must tolerate
+          print("identities without RestoreBehavior must not raise")
+          PY
+
+      - name: Checkout the board repository beside it
+        run: |
+          set -euo pipefail
+          git init -q UniXNU-vermeer
+          # This repository is the board repository.
+          git -C UniXNU-vermeer remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C UniXNU-vermeer fetch -q --depth 1 origin "$GITHUB_SHA"
+          git -C UniXNU-vermeer checkout -q FETCH_HEAD
+          test -f UniXNU-vermeer/board.toml || { echo "board.toml missing"; exit 1; }
+
+      - name: Install the IPSW and AEA tools
+        run: |
+          set -euo pipefail
+          brew install blacktop/tap/ipsw openssl@3
+          echo "ipsw: $(ipsw version 2>&1 | head -2 | tr "\n" " ")"
+          echo "aea:  $(ls -l /usr/bin/aea)"
+          echo "openssl@3: $(brew --prefix openssl@3)"
+          echo
+          # kits/VerifiedRoot/tests/check.py:28 calls a bare `openssl genpkey -algorithm RSA`.
+          # macOS ships LibreSSL as /usr/bin/openssl, which does not reliably accept that, so
+          # put Homebrew's OpenSSL 3 first on PATH for the rest of the job.
+          OSSL_PREFIX=$(brew --prefix openssl@3)
+          echo "$OSSL_PREFIX/bin" >> "$GITHUB_PATH"
+          echo "PATH will start with $OSSL_PREFIX/bin"
+          export PATH="$OSSL_PREFIX/bin:$PATH"
+          echo "--- the openssl check.py will actually run ---"
+          command -v openssl
+          openssl version
+          echo "--- can it generate a 3072-bit RSA key (what check.py needs)? ---"
+          T=$(mktemp -d)
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$T/k.pem" && echo "genpkey OK"
+          openssl pkey -in "$T/k.pem" -pubout -out "$T/k.pub" && echo "pubout OK"
+          head -1 "$T/k.pub"
+          rm -rf "$T"
+
+      - name: Install the 23G90 profile into UniXNU (whole directory)
+        run: |
+          set -euo pipefail
+          SRC="profiles/os/$PROFILE_DIR"
+          DST="UniXNU/profiles/os/$PROFILE_DIR"
+          test -d "$SRC" || { echo "missing $SRC"; exit 1; }
+          rm -rf "$DST"; mkdir -p "$(dirname "$DST")"; cp -R "$SRC" "$DST"
+          for f in profile.toml configs/ipados.config patches/xnu/series; do
+            test -f "$DST/$f" || { echo "MISSING $f"; exit 1; }
+            echo "  ok $f"
+          done
+
+      - name: Point the board at the iPhone profile
+        run: |
+          set -euo pipefail
+          cd UniXNU-vermeer
+          python3 - <<"PY"
+          import os, re
+          from pathlib import Path
+          p = Path("board.toml")
+          text = p.read_text()
+          want = os.environ["PROFILE_DIR"]
+          current = re.search(r'^os_profile\s*=\s*"([^"]*)"', text, re.M)
+          if current is None:
+              raise SystemExit("board.toml has no os_profile line")
+          if current.group(1) == want:
+              print("os_profile already", want)
+          else:
+              p.write_text(re.sub(r'^os_profile\s*=\s*"[^"]*"', 'os_profile = "%s"' % want,
+                                  text, count=1, flags=re.M))
+              print("os_profile rewritten to", want)
+          print("os_profile:", re.search(r'^os_profile\s*=\s*"([^"]*)"', p.read_text(), re.M).group(1))
+          PY
+
+      - name: Optionally fetch the whole IPSW locally (fallback for Range transport)
+        if: inputs.use_local_ipsw == true
+        run: |
+          set -euo pipefail
+          # Only a transport workaround: the identity check and both plaintext pins below still
+          # run, so a local file cannot mask a wrong member or a wrong digest.
+          # 11,481,186,987 bytes / sha256 df5557bbfb2461e77b85dc7bef660af40e431d27e9750087850852d6890e8a3a
+          URL=$(python3 -c "import tomllib,sys;print(tomllib.load(open(sys.argv[1],'rb'))['ipsw']['url'])" \
+                  "profiles/os/$PROFILE_DIR/profile.toml")
+          echo "downloading $URL"
+          DEST="$RUNNER_TEMP/$(basename "$URL")"
+          curl -fL --retry 3 --retry-delay 5 -o "$DEST.partial" "$URL"
+          SIZE=$(stat -f%z "$DEST.partial")
+          echo "downloaded $SIZE bytes (want 11481186987)"
+          [ "$SIZE" -eq 11481186987 ] || { echo "size mismatch"; exit 1; }
+          ACTUAL=$(shasum -a 256 "$DEST.partial" | cut -d" " -f1)
+          echo "sha256 $ACTUAL"
+          [ "$ACTUAL" = "df5557bbfb2461e77b85dc7bef660af40e431d27e9750087850852d6890e8a3a" ] || { echo "sha256 mismatch"; exit 1; }
+          mv "$DEST.partial" "$DEST"
+          echo "UNIXNU_IPSW=$DEST" >> "$GITHUB_ENV"
+          echo "ipsw: local $DEST (verified)"
+
+      - name: Prove which BuildIdentity will be selected (reads only BuildManifest.plist)
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          # Before a single byte of the 10 GB payload is fetched: read the manifest through
+          # the patched Ipw and print exactly which identity it picks, then stop unless that
+          # is the Customer Erase Install for this device.
+          python3 - <<"PY"
+          import io, os, plistlib, sys, urllib.request, zipfile
+          from pathlib import Path
+
+          # Read BuildManifest.plist straight out of the IPSW (HTTP range) instead of building a
+          # unixnu Context: Context() needs the SoC feed cached, which only fetch/tree/build/
+          # defconfig/release are allowed to populate, and this check must not depend on that.
+          profile = Path("../profiles/os", os.environ["PROFILE_DIR"], "profile.toml").read_text()
+          import tomllib
+          cfg = tomllib.loads(profile)["ipsw"]
+          url = cfg["url"]
+          print(f"IPSW : {url}")
+
+          class RangeFile(io.RawIOBase):
+              """Minimal range reader: enough to pull the zip central directory + this member."""
+              def __init__(self, u):
+                  self.u, self.pos = u, 0
+                  req = urllib.request.Request(u, method="HEAD")
+                  self.size = int(urllib.request.urlopen(req, timeout=60).headers["Content-Length"])
+              def seekable(self): return True
+              def readable(self): return True
+              def tell(self): return self.pos
+              def seek(self, off, whence=0):
+                  self.pos = off if whence == 0 else self.pos + off if whence == 1 else self.size + off
+                  return self.pos
+              def read(self, n=-1):
+                  if n is None or n < 0: n = self.size - self.pos
+                  if n == 0 or self.pos >= self.size: return b""
+                  end = min(self.pos + n, self.size) - 1
+                  req = urllib.request.Request(self.u, headers={"Range": f"bytes={self.pos}-{end}"})
+                  data = urllib.request.urlopen(req, timeout=120).read()
+                  self.pos += len(data)
+                  return data
+              def readinto(self, b):
+                  d = self.read(len(b)); b[:len(d)] = d; return len(d)
+
+          z = zipfile.ZipFile(io.BufferedReader(RangeFile(url), buffer_size=1 << 20))
+          m = plistlib.loads(z.read("BuildManifest.plist"))
+          print(f"       {m['ProductVersion']} ({m['ProductBuildVersion']}) for {m['SupportedProductTypes']}")
+          print()
+          print("every BuildIdentity:")
+          for i, item in enumerate(m["BuildIdentities"]):
+              info = item.get("Info", {})
+              print(f"  [{i}] class={info.get('DeviceClass')} rb={info.get('RestoreBehavior', '<none>')} " +
+                    f"chip={item.get('ApChipID')} board={item.get('ApBoardID')} variant={info.get('Variant')}")
+          print()
+
+          # The patched selector: first identity that matches class + Erase + chip + board.
+          want = {"device_class": cfg["device_class"], "chip_id": int(cfg["chip_id"]), "board_id": int(cfg["board_id"])}
+          sel = None
+          for i, item in enumerate(m["BuildIdentities"]):
+              info = item.get("Info", {})
+              if (info.get("DeviceClass") == want["device_class"]
+                      and info.get("RestoreBehavior") == "Erase"
+                      and int(item["ApChipID"], 16) == want["chip_id"]
+                      and int(item["ApBoardID"], 16) == want["board_id"]):
+                  sel, idx = item, i
+                  break
+          if sel is None:
+              raise SystemExit("no Erase build identity for this device in the manifest")
+          info = sel.get("Info", {})
+          print(f"SELECTED index={idx}")
+          for k in ("DeviceClass", "RestoreBehavior", "Variant"):
+              print(f"  {k:15s}= {info.get(k)}")
+          print(f"  {'ApChipID':15s}= {sel.get('ApChipID')}")
+          print(f"  {'ApBoardID':15s}= {sel.get('ApBoardID')}")
+          print()
+          print("component paths this identity names:")
+          for c in ("OS", "Cryptex1,SystemOS", "KernelCache", "DeviceTree"):
+              e = sel.get("Manifest", {}).get(c)
+              print(f"  {c:18s} {e['Info']['Path']}" if e else f"  {c:18s} <absent>")
+          print()
+
+          # Exact match, not a substring: "Research Customer Erase Install (IPSW)" contains
+          # "Customer Erase Install" too, and [4] "Recovery Customer Install" is Erase as well.
+          problems = []
+          if info.get("DeviceClass") != "v57ap":
+              problems.append(f"DeviceClass={info.get('DeviceClass')!r} != 'v57ap'")
+          if info.get("RestoreBehavior") != "Erase":
+              problems.append(f"RestoreBehavior={info.get('RestoreBehavior')!r} != 'Erase'")
+          if info.get("Variant") != "Customer Erase Install (IPSW)":
+              problems.append(f"Variant={info.get('Variant')!r} != 'Customer Erase Install (IPSW)'")
+          if int(sel["ApChipID"], 16) != 0x8150:
+              problems.append(f"ApChipID={sel['ApChipID']} != 0x8150")
+          if int(sel["ApBoardID"], 16) != 0x08:
+              problems.append(f"ApBoardID={sel['ApBoardID']} != 0x08")
+          expect = {
+              "OS": "094-96558-090.dmg.aea",
+              "Cryptex1,SystemOS": "094-95851-092.dmg.aea",
+              "KernelCache": "kernelcache.release.v57",
+              "DeviceTree": "Firmware/all_flash/DeviceTree.v57ap.im4p",
+          }
+          for c, want_path in expect.items():
+              got = sel.get("Manifest", {}).get(c, {}).get("Info", {}).get("Path")
+              if got != want_path:
+                  problems.append(f"{c} path {got!r} != {want_path!r}")
+          if problems:
+              for p in problems: print("  PROBLEM:", p)
+              raise SystemExit("the selected BuildIdentity is not the pinned 23G90 donor")
+          print("selected identity matches the pinned 23G90 expectations exactly")
+          PY
+
+      - name: Phase 1 — unwrap the donor disk images
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          cd UniXNU
+          ./unixnu defconfig vermeer_defconfig -D ../UniXNU-vermeer --os "$PROFILE_DIR" || exit 1
+          df -h . | tail -1
+          echo "=== unwrapping OS and Cryptex1,SystemOS ==="
+          date +%s > /tmp/unwrap.start
+          python3 - <<"PY"
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu import ipsw as ipsw_mod
+          ctx = Context(parser().parse_args(["status", "-D", "../UniXNU-vermeer", "--os", os.environ["PROFILE_DIR"]]))
+          src = ipsw_mod.Ipsw(ctx)
+          out = {}
+          for component in ("OS", "Cryptex1,SystemOS"):
+              p = src.disk_image(component)
+              print(f"  {component}: {p} ({p.stat().st_size} bytes)", flush=True)
+              out[component] = str(p)
+          env = Path(os.environ["GITHUB_ENV"])
+          env.open("a").write("OS_DMG=%s\n" % out["OS"])
+          env.open("a").write("SYSTEMOS_DMG=%s\n" % out["Cryptex1,SystemOS"])
+          PY
+          RC=$?
+          echo "unwrap exit=$RC elapsed=$(( $(date +%s) - $(cat /tmp/unwrap.start) ))s"
+          [ "$RC" -ne 0 ] && exit "$RC"
+          df -h . | tail -1
+
+      - name: Verify the decrypted images against the profile
+        run: |
+          set -euo pipefail
+          python3 - <<"PY"
+          import hashlib, os, tomllib
+          from pathlib import Path
+          prof = tomllib.loads(Path(os.environ["GITHUB_WORKSPACE"], "profiles/os",
+                                    os.environ["PROFILE_DIR"], "profile.toml").read_text())
+          for env, key in (("OS_DMG", "os_image_sha256"), ("SYSTEMOS_DMG", "systemos_image_sha256")):
+              p = Path(os.environ[env])
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              ok = h.hexdigest() == prof["root"][key]
+              print(f"  {p.name}: {p.stat().st_size} bytes")
+              print(f"    sha256 {h.hexdigest()}")
+              print(f"    profile {prof['root'][key]}")
+              print(f"    match={ok}")
+              if not ok: raise SystemExit(f"{p.name} does not match the profile")
+          print("both images match the profile")
+          PY
+
+      - name: Phase 2 — generate the owner-signed policies
+        run: |
+          set +e
+          cd UniXNU
+          OS_UUID=$(python3 -c "import tomllib,sys;print(tomllib.load(open(sys.argv[1],'rb'))['root']['os_volume_uuid'])" "../profiles/os/$PROFILE_DIR/profile.toml") || exit 1
+          SYS_UUID=$(python3 -c "import tomllib,sys;print(tomllib.load(open(sys.argv[1],'rb'))['root']['systemos_volume_uuid'])" "../profiles/os/$PROFILE_DIR/profile.toml") || exit 1
+          echo "OS uuid:       $OS_UUID"
+          echo "SystemOS uuid: $SYS_UUID"
+          df -h . | tail -1
+          echo "=== make-root-policies ==="
+          date +%s > /tmp/pol.start
+          python3 scripts/make-root-policies.py \
+              --tree . \
+              --output build/verified-root-23G90 \
+              --window "OS=${OS_DMG}:${OS_UUID}" \
+              --window "SystemOS=${SYSTEMOS_DMG}:${SYS_UUID}" 2>&1 | tee /tmp/policies.log
+          RC=${PIPESTATUS[0]}
+          echo "exit=$RC elapsed=$(( $(date +%s) - $(cat /tmp/pol.start) ))s"
+          [ "$RC" -ne 0 ] && { echo "--- tail ---"; tail -60 /tmp/policies.log; exit "$RC"; }
+          echo
+          echo "=== produced ==="
+          find build/verified-root-23G90 -type f -exec ls -l {} \;
+          echo "=== block tables (outside the policy dir) ==="
+          ls -l build/verified-root-OS/hashes.bin build/verified-root-SystemOS/hashes.bin
+          df -h . | tail -1
+
+      - name: Cross-check every report against the profile
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          python3 - <<"PY"
+          import json, os, tomllib
+          from pathlib import Path
+          root = tomllib.loads(Path(os.environ["GITHUB_WORKSPACE"], "profiles/os",
+                                    os.environ["PROFILE_DIR"], "profile.toml").read_text())["root"]
+          ok = True
+          keys = Path("build/verified-root-host/keys")
+          print("owner anchor (public) exists:", (keys / "owner-public.pem").is_file())
+          for name, uk, hk in (("OS", "os_volume_uuid", "os_image_sha256"),
+                               ("SystemOS", "systemos_volume_uuid", "systemos_image_sha256")):
+              p = Path("build/verified-root-23G90", name, "verification.json")
+              if not p.is_file():
+                  print(f"  {name}: MISSING"); ok = False; continue
+              r = json.loads(p.read_text())
+              u = r["volume_uuid"] == root[uk].upper()
+              h = r["image_sha256"] == root[hk]
+              t = (Path("build/verified-root-23G90", name, "trusted-key.bin").read_bytes())
+              print(f"  {name}: uuid={u} hash={h} bytes={r['image_bytes']} blocks={r['blocks_verified']} anchor_len={len(t)}")
+              ok = ok and u and h and len(t) == 395
+          if not ok: raise SystemExit("policy reports disagree with the profile")
+          print("policies are consistent with the profile")
+          PY
+
+      - name: Upload only the small policy artefacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k70-ios26-policies
+          # 544-byte headers, 395-byte anchors, verification records and a 112 MiB block table
+          # set. The decrypted images (15 GiB) are NOT uploaded.
+          path: |
+            UniXNU/build/verified-root-23G90/**
+            UniXNU/build/verified-root-OS/hashes.bin
+            UniXNU/build/verified-root-SystemOS/hashes.bin
+            /tmp/policies.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Summary
+        if: always()
+        shell: bash {0}
+        run: |
+          set +e
+          {
+            echo "## 23G90 policy generation"
+            echo
+            echo "| item | value |"
+            echo "| --- | --- |"
+            echo "| profile | $PROFILE_DIR |"
+            echo "| UniXNU pin | $UNIXNU_PIN |"
+            echo "| board | this repository at $GITHUB_SHA |"
+            echo "| OS image | ${OS_DMG:-<none>} |"
+            echo "| SystemOS image | ${SYSTEMOS_DMG:-<none>} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -h "$GITHUB_WORKSPACE" | tail -2
+          exit 0
+
+      - name: Remove the proprietary images before the runner is recycled
+        if: always()
+        shell: bash {0}
+        run: |
+          set +e
+          rm -rf UniXNU/out/ipsw
+          [ -n "${OS_DMG:-}" ] && rm -f "$OS_DMG"
+          [ -n "${SYSTEMOS_DMG:-}" ] && rm -f "$SYSTEMOS_DMG"
+          rm -rf UniXNU/.cache/firmware
+          echo "cleaned"; df -h "$GITHUB_WORKSPACE" | tail -2
+          exit 0

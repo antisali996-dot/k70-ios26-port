@@ -1,0 +1,530 @@
+diff --git a/emit_prelink.py b/emit_prelink.py
+index 0c104a6..013c47a 100644
+--- a/emit_prelink.py
++++ b/emit_prelink.py
+@@ -317,6 +317,8 @@ def main():
+                         help='Explicit original void(void) policy initializer, called before lockdown; requires source ABI')
+     parser.add_argument('--fileset-map', type=Path, help='existing exact-input pairing for an MH_FILESET cache')
+     parser.add_argument('--fileset-reference', type=Path, help='symbol-bearing comparison kernel for fileset matching')
++    parser.add_argument('--integrity-contract', type=Path,
++                        help='explicit crypto-integrity contract JSON from the build plan')
+     parser.add_argument('--allow-missing', action='store_true',
+                         help='MH_FILESET only: emit an experimental image with incomplete mappings')
+     args = parser.parse_args()
+@@ -334,6 +336,27 @@ def main():
+         from fileset_match import match_images, MATCHER_VERSION, matcher_signature
+         reference_data = args.fileset_reference.read_bytes() if args.fileset_reference else None
+         reference_hash = hashlib.sha256(reference_data).hexdigest() if reference_data is not None else None
++        # The integrity contract is explicit build-plan input. Bind its fingerprint
++        # to cache reuse: a changed contract must invalidate a stale map even when
++        # native/donor/reference/tool are unchanged.
++        expected_contract = None
++        expected_contract_fp = None
++        if args.integrity_contract:
++            from integrity_contract import (contract_from_plan, contract_fingerprint,
++                                            contract_matches_pairing, IntegrityContractError)
++            try:
++                expected_contract = contract_from_plan(json.loads(args.integrity_contract.read_text()))
++            except IntegrityContractError as error:
++                parser.error(f'invalid integrity contract: {error}')
++            expected_contract_fp = contract_fingerprint(expected_contract)
++
++            def contract_matches(pairing):
++                return contract_matches_pairing(pairing, expected_contract)
++        else:
++            from integrity_contract import contract_matches_pairing
++            def contract_matches(pairing):
++                return contract_matches_pairing(pairing, None)
++
+         map_path = args.fileset_map or args.output.with_suffix('.map.json')
+         if args.fileset_map:
+             pairing = json.loads(map_path.read_text())
+@@ -342,6 +365,8 @@ def main():
+                 parser.error('fileset map predates the current matching checks; regenerate it')
+             if reference_data is not None and pairing.get('reference_sha256') != reference_hash:
+                 parser.error('fileset map does not match the supplied reference kernel')
++            if not contract_matches(pairing):
++                parser.error('fileset map integrity contract does not match the supplied contract; regenerate it')
+         else:
+             pairing = None
+             if map_path.is_file():
+@@ -349,12 +374,15 @@ def main():
+                 try:
+                     validate_map(original_data, native_data, cached)
+                     if (cached.get('matcher_version') == MATCHER_VERSION and cached.get('matcher_signature') == matcher_signature()
+-                            and cached.get('reference_sha256') == reference_hash):
++                            and cached.get('reference_sha256') == reference_hash and contract_matches(cached)):
+                         pairing = cached
+                 except ValueError:
+                     pass
+             if pairing is None:
+                 pairing = match_images(original_data, native_data, reference_data=reference_data)
++                if expected_contract is not None:
++                    pairing['integrity_contract'] = expected_contract
++                    pairing['integrity_contract_fingerprint'] = expected_contract_fp
+                 atomic_write(map_path, (json.dumps(pairing, indent=2) + '\n').encode())
+         # An experimental image binds every unmatched function start to the
+         # panic stub, so an unknown call reports its site instead of jumping to
+@@ -368,8 +396,10 @@ def main():
+         # The old static-prelink --slide option is not applied to this format.
+         write_candidate(image, report, args.output, args.output.with_suffix('.json'), args.allow_missing)
+         return
+-    if args.fileset_map or args.fileset_reference or args.allow_missing:
+-        parser.error('--fileset-map, --fileset-reference and --allow-missing require an MH_FILESET input')
++    if args.fileset_map or args.fileset_reference or args.allow_missing or args.integrity_contract:
++        # A supplied integrity contract must never be silently dropped by the
++        # legacy non-fileset backend (which has no HMAC/seal domain contract).
++        parser.error('--fileset-map, --fileset-reference, --allow-missing and --integrity-contract require an MH_FILESET input')
+     image, report = emit(native_data, original_data, args.root, args.slide, initializers)
+     args.output.parent.mkdir(parents=True, exist_ok=True)
+     args.output.write_bytes(image)
+diff --git a/fileset_emit.py b/fileset_emit.py
+index fe6a617..d1534e2 100755
+--- a/fileset_emit.py
++++ b/fileset_emit.py
+@@ -704,7 +704,21 @@ def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_securi
+         cache, native.base, closure, early_security_init, set(roots))
+     pairs = {(address + collection_slide) & MASK64: target for address, target in pairs.items()}
+     from fileset_segmented import SegmentedEmit
+-    emit = SegmentedEmit(cache, native, pairs, closure)
++    # Integrity contract is explicit in the build plan (serialized into the map),
++    # never inferred from product sections. None keeps historical strict behavior.
++    contract_plan = payload.get('integrity_contract')
++    integrity_contract = None
++    if contract_plan is not None:
++        from integrity_contract import contract_from_plan, contract_fingerprint, IntegrityContractError
++        integrity_contract = contract_from_plan(contract_plan)
++        # The contract's absence/provider evidence is bound to a specific native
++        # image. Re-verify against the bytes actually read, not the plan text.
++        actual_native_sha = hashlib.sha256(native_data).hexdigest()
++        if integrity_contract['native_sha256'] != actual_native_sha:
++            raise IntegrityContractError(
++                'integrity contract native_sha256 does not match the native image read: '
++                f"contract={integrity_contract['native_sha256']} actual={actual_native_sha}")
++    emit = SegmentedEmit(cache, native, pairs, closure, integrity_contract=integrity_contract)
+     emit.site_pairs = reviewed_sites(inputs, native, collection_slide)
+     emit.stub, emit.stubbed = None, defaultdict(Counter)
+     emit.old_starts = set(emit.old.function_starts())
+diff --git a/fileset_match.py b/fileset_match.py
+index c3e4206..bef5a40 100755
+--- a/fileset_match.py
++++ b/fileset_match.py
+@@ -20,7 +20,10 @@ def matcher_signature():
+     """Invalidate cached maps when analysis code or reviewed evidence changes."""
+     root = Path(__file__).parent
+     digest = hashlib.sha256()
+-    for path in [Path(__file__),root/'kc_image.py',root/'fileset_shape.py',*sorted((root/'fixtures').glob('fileset-*-symbols.json'))]:
++    for path in [Path(__file__),root/'kc_image.py',root/'fileset_shape.py',
++                 root/'fileset_emit.py',root/'fileset_segmented.py',root/'emit_prelink.py',
++                 root/'integrity_contract.py',
++                 *sorted((root/'fixtures').glob('fileset-*-symbols.json'))]:
+         digest.update(path.name.encode()+b'\0'+path.read_bytes())
+     return digest.hexdigest()
+ 
+@@ -1073,10 +1076,17 @@ def main():
+     parser.add_argument('--out', help='write the pairing as JSON to this path')
+     parser.add_argument('--max-rounds', type=int, default=40, help='call graph propagation rounds')
+     parser.add_argument('--reference-kernel', type=Path, help='additional symbol-bearing kernel for unique code matches')
++    parser.add_argument('--integrity-contract', type=Path,
++                        help='JSON crypto-integrity contract from the build plan (explicit, not inferred)')
+     args = parser.parse_args()
+     payload = match_images(Path(args.kernelcache).read_bytes(), Path(args.native).read_bytes(),
+                            args.entry, args.max_rounds,
+                            args.reference_kernel.read_bytes() if args.reference_kernel else None)
++    if args.integrity_contract:
++        from integrity_contract import contract_from_plan, contract_fingerprint
++        contract = contract_from_plan(json.loads(args.integrity_contract.read_text()))
++        payload['integrity_contract'] = contract
++        payload['integrity_contract_fingerprint'] = contract_fingerprint(contract)
+     if args.out:
+         Path(args.out).write_text(json.dumps(payload, indent=1))
+         print(f'wrote {args.out}')
+diff --git a/fileset_segmented.py b/fileset_segmented.py
+index 994b116..75ae445 100644
+--- a/fileset_segmented.py
++++ b/fileset_segmented.py
+@@ -15,6 +15,13 @@ from fileset_emit import inline_data_ranges, inside
+ class SegmentedEmit(Emit):
+     site_pairs = {}
+ 
++    def __init__(self, *args, integrity_contract=None, **kwargs):
++        super().__init__(*args, **kwargs)
++        # An explicit, build-plan-derived crypto-integrity contract. None keeps
++        # the historical source-mode behavior (strict native 32-byte seal) for
++        # backward compatibility. Never inferred from a missing section.
++        self.integrity_contract = integrity_contract
++
+     def rebind(self, target, site):
+         if not self.mapped(target):
+             return target
+@@ -286,15 +293,32 @@ class SegmentedEmit(Emit):
+         flags, = struct.unpack_from('<I', self.data, self.fileoff+24)
+         struct.pack_into('<I', self.data, self.fileoff+24, flags | MH_DYLIB_IN_CACHE)
+         # corecrypto authenticates the relocated __text bytes in a fileset.
++        # Which integrity domain applies is an explicit build-plan contract,
++        # never inferred from a missing section. Without a contract keep the
++        # historical strict source-mode behavior.
+         code = next(s for s in self.native.sections if s['segment'] == '__TEXT_EXEC' and s['name'] == '__text')
+         seals = [s for s in self.native.sections if s['name'] == '__fips_hmacs']
+-        if len(seals) != 1 or seals[0]['size'] != 32:
+-            raise ValueError('Expected one 32-byte corecrypto HMAC field')
+-        code_at = self.layout.translate(code['va']) - self.cache.base
+-        digest = hmac.new(b'\0', self.data[code_at:code_at+code['size']], hashlib.sha256).digest()
+-        seal_at = self.layout.translate(seals[0]['va']) - self.cache.base
+-        self.data[seal_at:seal_at+32] = digest
+-        self.report['corecrypto_hmac_sha256'] = digest.hex()
++        do_native_seal = True
++        if self.integrity_contract is not None:
++            from integrity_contract import decide_native_seal, contract_fingerprint
++            decision, reason = decide_native_seal(
++                self.integrity_contract, [s['size'] for s in seals])
++            self.report['integrity_contract'] = contract_fingerprint(self.integrity_contract)
++            # not_applicable skips ONLY the native HMAC sub-step. All entry-header
++            # patching above already ran; no early return that could skip future work.
++            do_native_seal = decision == 'seal'
++            if not do_native_seal:
++                self.report['native_seal'] = 'not_applicable'
++                self.report['native_seal_reason'] = reason
++        else:
++            if len(seals) != 1 or seals[0]['size'] != 32:
++                raise ValueError('Expected one 32-byte corecrypto HMAC field')
++        if do_native_seal:
++            code_at = self.layout.translate(code['va']) - self.cache.base
++            digest = hmac.new(b'\0', self.data[code_at:code_at+code['size']], hashlib.sha256).digest()
++            seal_at = self.layout.translate(seals[0]['va']) - self.cache.base
++            self.data[seal_at:seal_at+32] = digest
++            self.report['corecrypto_hmac_sha256'] = digest.hex()
+ 
+     def seal_components(self):
+         """Reseal original components whose FIPS HMAC covers __TEXT_EXEC,__text that branch rebinding changed.
+@@ -303,6 +327,17 @@ class SegmentedEmit(Emit):
+         emitted bytes, which fipspost_get_hmac reads through MH_DYLIB_IN_CACHE (section address + slide).
+         """
+         sealed = {}
++        retained_check = None
++        if self.integrity_contract is not None:
++            from integrity_contract import decide_retained_seal, observed_retained_fields
++            # A retained provider cannot use the generic 'no field -> skip' rule.
++            # Use the SAME closure filtering as the real seal loop below: a
++            # provider present in donor but dropped from the output closure must
++            # be treated as absent (fail-closed), not pass precheck unsealed.
++            observed = observed_retained_fields(
++                self.cache.entries.keys(), self.closure,
++                lambda name: Image(self.cache.data, self.cache.entries[name][1]).sections)
++            decide_retained_seal(self.integrity_contract, observed)
+         for name, (_, entry_at) in self.cache.entries.items():
+             if name == 'com.apple.kernel' or self.closure is not None and name not in self.closure:
+                 continue
+diff --git a/integrity_contract.py b/integrity_contract.py
+new file mode 100644
+index 0000000..6eef35f
+--- /dev/null
++++ b/integrity_contract.py
+@@ -0,0 +1,307 @@
++"""Explicit crypto-integrity contract for fileset sealing.
++
++The prelink kit has two distinct FIPS HMAC domains:
++
++  native   -- a source-built corecrypto provider linked into com.apple.kernel,
++              whose __fips_hmacs field seals that native __text (source mode).
++  retained -- the original com.apple.kec.corecrypto component, whose own
++              __fips_hmacs field seals that component's __TEXT_EXEC,__text.
++
++Which domains apply is NOT inferred from a missing section.  It is an explicit
++build-plan contract, bound into the emitted report and the cache-input hash.
++
++native_domain is three-state.  'unknown' always blocks: a missing native field
++alone never proves the native POST domain is absent.
++"""
++
++RETAINED_CORECRYPTO = 'com.apple.kec.corecrypto'
++NATIVE_KERNEL = 'com.apple.kernel'
++
++SOURCE = 'source'
++PRELINKED_RETAINED_ONLY = 'prelinked_retained_only'
++
++NATIVE_REQUIRED = 'required'
++NATIVE_NOT_APPLICABLE = 'not_applicable'
++NATIVE_UNKNOWN = 'unknown'
++
++ABSENCE_SCHEMA = 1
++
++# The two source-hook translation units whose macro must be undefined for the
++# native source POST domain to be absent. Both are required and must be unique.
++REQUIRED_SOURCE_HOOK_UNITS = ('prng_random', 'OSKext')
++
++
++def _is_sha256(value):
++    return (isinstance(value, str) and len(value) == 64 and
++            all(c in '0123456789abcdefABCDEF' for c in value))
++
++
++def _require_sha256(value, label):
++    if not _is_sha256(value):
++        raise IntegrityContractError(f'{label} must be a 64-char hex SHA-256, got {value!r}')
++
++
++def validate_absence_evidence(evidence):
++    """Validate the evidence that native has no source POST/HMAC consumer.
++
++    KAT (algorithm correctness) is NOT absence evidence and is kept separate.
++    native_post_absent=true may only be declared when this audit-derived
++    evidence is complete and internally consistent.
++    """
++    if not isinstance(evidence, dict):
++        raise IntegrityContractError('absence_evidence must be a mapping')
++    schema_version = evidence.get('schema_version', evidence.get('schema'))
++    if schema_version != ABSENCE_SCHEMA:
++        raise IntegrityContractError(f'absence_evidence schema_version must be {ABSENCE_SCHEMA}')
++    _require_sha256(evidence.get('native_sha256'), 'absence_evidence.native_sha256')
++
++    # Source-hook TUs: the two required units must each appear exactly once,
++    # with an explicit identity, strict compile/object hashes and macro_state
++    # literally 'undefined' (not defined=0, not a duplicate generic entry).
++    tus = evidence.get('source_hook_tus')
++    if not isinstance(tus, list):
++        raise IntegrityContractError('source_hook_tus must be a list')
++    seen_units = {}
++    for tu in tus:
++        if not isinstance(tu, dict):
++            raise IntegrityContractError('source-hook TU entry must be a mapping')
++        unit = tu.get('unit')
++        if not isinstance(unit, str) or not unit:
++            raise IntegrityContractError('source-hook TU missing unit identity')
++        if unit not in REQUIRED_SOURCE_HOOK_UNITS:
++            raise IntegrityContractError(f'unexpected source-hook TU unit: {unit!r}')
++        if unit in seen_units:
++            raise IntegrityContractError(f'duplicate source-hook TU unit: {unit}')
++        seen_units[unit] = True
++        _require_sha256(tu.get('compile_record_sha256'), f'{unit}.compile_record_sha256')
++        _require_sha256(tu.get('object_sha256'), f'{unit}.object_sha256')
++        if tu.get('macro_state') != 'undefined':
++            raise IntegrityContractError(
++                f"{unit}.macro_state must be 'undefined', got {tu.get('macro_state')!r}")
++    missing = [u for u in REQUIRED_SOURCE_HOOK_UNITS if u not in seen_units]
++    if missing:
++        raise IntegrityContractError(f'missing required source-hook TUs: {missing}')
++
++    # NativeAES audit: every hash strictly validated; member list non-empty
++    # with valid hashes; conclusion explicit; unresolved must be empty.
++    aes = evidence.get('native_aes_audit')
++    if not isinstance(aes, dict):
++        raise IntegrityContractError('absence_evidence needs native_aes_audit')
++    _require_sha256(aes.get('source_sha256'), 'native_aes_audit.source_sha256')
++    _require_sha256(aes.get('bindings_sha256'), 'native_aes_audit.bindings_sha256')
++    members = aes.get('linked_archive_member_sha256')
++    if not isinstance(members, list) or not members:
++        raise IntegrityContractError('native_aes_audit.linked_archive_member_sha256 must be a non-empty list')
++    for i, m in enumerate(members):
++        _require_sha256(m, f'native_aes_audit.linked_archive_member_sha256[{i}]')
++    _require_sha256(aes.get('reference_report_sha256'), 'native_aes_audit.reference_report_sha256')
++    if aes.get('hmac_post_consumer') != 'absent':
++        raise IntegrityContractError(
++            "native_aes_audit.hmac_post_consumer must be 'absent' for native_post_absent")
++    if aes.get('unresolved') != []:
++        raise IntegrityContractError('native_aes_audit.unresolved must be an empty list')
++
++    # KAT is separate: strict hashes and honest status. Never absence evidence.
++    kat = evidence.get('kat_evidence')
++    if not isinstance(kat, dict):
++        raise IntegrityContractError('absence_evidence needs separate kat_evidence mapping')
++    if kat.get('status') not in ('compiled_not_executed', 'target_executed_passed'):
++        raise IntegrityContractError(f'unknown kat_evidence.status: {kat.get("status")!r}')
++    _require_sha256(kat.get('implementation_sha256'), 'kat_evidence.implementation_sha256')
++    _require_sha256(kat.get('test_suite_sha256'), 'kat_evidence.test_suite_sha256')
++    return evidence
++
++
++class IntegrityContractError(ValueError):
++    """Raised when the declared contract and the observed products disagree."""
++
++
++def contract_from_plan(plan):
++    """Build a normalized contract from an explicit build-plan mapping.
++
++    Required keys:
++      crypto_bootstrap    : 'source' | 'prelinked'
++      native_domain       : 'required' | 'not_applicable' | 'unknown'
++      native_post_absent  : bool  (native has no source POST/HMAC consumer,
++                                   proven by the pinned compile guard + linkmap)
++      retained_required   : bool  (retained original corecrypto is a required
++                                   component in this build)
++    """
++    if not isinstance(plan, dict):
++        raise IntegrityContractError('contract plan must be a mapping')
++    mode = plan.get('crypto_bootstrap')
++    domain = plan.get('native_domain')
++    native_post_absent = plan.get('native_post_absent')
++    retained_required = plan.get('retained_required')
++    native_sha256 = plan.get('native_sha256')
++
++    if mode not in (SOURCE, PRELINKED_RETAINED_ONLY):
++        raise IntegrityContractError(f'unknown crypto_bootstrap mode: {mode!r}')
++    if domain not in (NATIVE_REQUIRED, NATIVE_NOT_APPLICABLE, NATIVE_UNKNOWN):
++        raise IntegrityContractError(f'unknown native_domain: {domain!r}')
++    if not isinstance(native_post_absent, bool) or not isinstance(retained_required, bool):
++        raise IntegrityContractError('native_post_absent and retained_required must be bool')
++    if (not isinstance(native_sha256, str) or len(native_sha256) != 64 or
++            any(c not in '0123456789abcdefABCDEF' for c in native_sha256)):
++        raise IntegrityContractError('contract must bind native_sha256 (64 hex chars)')
++
++    # Mode/domain consistency is fail-closed.
++    if mode == SOURCE and domain != NATIVE_REQUIRED:
++        raise IntegrityContractError('source mode requires native_domain=required')
++    # Absence evidence is a prelinked-retained-only concept. Source mode has a
++    # live native POST domain; it must never claim native_post_absent=true.
++    if mode == SOURCE and native_post_absent:
++        raise IntegrityContractError('source mode cannot declare native_post_absent=true')
++    if mode == PRELINKED_RETAINED_ONLY and domain == NATIVE_REQUIRED:
++        raise IntegrityContractError('prelinked retained-only must not declare native_domain=required')
++    if mode == PRELINKED_RETAINED_ONLY and not retained_required:
++        raise IntegrityContractError('prelinked retained-only requires retained original corecrypto')
++    # not_applicable is only legal when the native POST consumer is proven absent.
++    if domain == NATIVE_NOT_APPLICABLE and not native_post_absent:
++        raise IntegrityContractError('native_domain=not_applicable requires native_post_absent proven')
++    # native_post_absent=true must be backed by audit-derived evidence, never a
++    # bare boolean. KAT alone does not prove absence.
++    evidence = plan.get('absence_evidence')
++    if native_post_absent:
++        validate_absence_evidence(evidence)
++        if evidence['native_sha256'].lower() != native_sha256.lower():
++            raise IntegrityContractError('absence_evidence native_sha256 disagrees with contract')
++        evidence = evidence  # keep in contract for report/audit binding
++
++    return {
++        'crypto_bootstrap': mode,
++        'native_domain': domain,
++        'native_post_absent': native_post_absent,
++        'retained_required': retained_required,
++        'native_sha256': native_sha256.lower(),
++        'absence_evidence': evidence,
++    }
++
++
++def decide_native_seal(contract, native_fips_fields):
++    """Decide how to treat the native __fips_hmacs seal.
++
++    native_fips_fields is the list of sizes of native __fips_hmacs sections.
++    Returns ('seal', None) or ('not_applicable', reason).  Any unknown/mismatch
++    raises IntegrityContractError (fail-closed).
++    """
++    domain = contract.get('native_domain')
++    # Only two explicit domains may decide a seal action. Every other value
++    # (unknown or arbitrary) must fail closed, never fall through to no-seal.
++    if domain == NATIVE_REQUIRED:
++        if len(native_fips_fields) != 1 or native_fips_fields[0] != 32:
++            raise IntegrityContractError(
++                f'native seal required but found {len(native_fips_fields)} __fips_hmacs fields '
++                f'(sizes={native_fips_fields}); expected exactly one 32-byte field')
++        return ('seal', None)
++
++    if domain == NATIVE_NOT_APPLICABLE:
++        if not contract.get('native_post_absent'):
++            raise IntegrityContractError('native seal not_applicable without proven absent POST consumer')
++        if native_fips_fields:
++            raise IntegrityContractError(
++                'native seal not_applicable but native still carries __fips_hmacs field(s); '
++                'inconsistent product - fail closed')
++        return ('not_applicable', 'native source POST domain absent; retained original corecrypto used')
++
++    raise IntegrityContractError(f'native_domain {domain!r} cannot authorize a sealing decision')
++
++
++def decide_retained_seal(contract, retained_entries):
++    """Validate the retained original-corecrypto seal contract.
++
++    retained_entries maps component name -> list of __fips_hmacs sizes.  The
++    required retained component must exist with exactly one 32-byte field;
++    'no field -> skip' (the generic seal_components rule) is NOT acceptable for
++    a required integrity provider.
++    """
++    if not contract['retained_required']:
++        return ('not_required', None)
++    fields = retained_entries.get(RETAINED_CORECRYPTO)
++    if fields is None:
++        raise IntegrityContractError(f'retained provider {RETAINED_CORECRYPTO} is required but absent')
++    if len(fields) != 1 or fields[0] != 32:
++        raise IntegrityContractError(
++            f'retained provider {RETAINED_CORECRYPTO} has unexpected __fips_hmacs layout: {fields}')
++    return ('seal', None)
++
++
++def observed_retained_fields(entries, closure, entry_sections_fn):
++    """Collect __fips_hmacs field sizes ONLY from entries the seal loop processes.
++
++    entries: iterable of component names present in the donor.
++    closure: the output closure (None = all entries emitted), or a set/list.
++    entry_sections_fn(name): returns section dicts for that component.
++
++    The required-provider precheck MUST use this same closure filtering as the
++    real seal loop; otherwise a provider present in donor but dropped from the
++    output passes precheck and is never sealed (fail-open).
++    """
++    observed = {}
++    for name in entries:
++        if name == NATIVE_KERNEL:
++            continue
++        if closure is not None and name not in closure:
++            continue
++        secs = [s['size'] for s in entry_sections_fn(name)
++                if s.get('name') == '__fips_hmacs']
++        if secs:
++            observed[name] = secs
++    return observed
++
++
++def contract_matches_pairing(pairing, expected_contract):
++    """Whether a cached fileset map carries the expected integrity contract.
++
++    A map without a contract only matches when no contract is expected. A
++    changed contract (fingerprint differs) never matches, so stale maps are
++    rejected even when native/donor/reference/tool are unchanged.
++    """
++    stored = pairing.get('integrity_contract') if isinstance(pairing, dict) else None
++    if stored is None and expected_contract is None:
++        return True
++    if stored is None or expected_contract is None:
++        return False
++    try:
++        return contract_fingerprint(contract_from_plan(stored)) == contract_fingerprint(expected_contract)
++    except IntegrityContractError:
++        return False
++
++
++def contract_fingerprint(contract):
++    """Stable representation for report/input-hash binding.
++
++    Includes a canonical hash of absence_evidence so any evidence change
++    invalidates the contract, without depending on dict key order.
++    """
++    import hashlib
++    import json
++    ev = contract.get('absence_evidence')
++    ev_hash = hashlib.sha256(
++        json.dumps(ev, sort_keys=True, separators=(',', ':')).encode()).hexdigest() if ev is not None else 'none'
++    return '|'.join((
++        f"mode={contract['crypto_bootstrap']}",
++        f"native={contract['native_domain']}",
++        f"native_post_absent={int(contract['native_post_absent'])}",
++        f"retained_required={int(contract['retained_required'])}",
++        f"native_sha256={contract['native_sha256']}",
++        f"absence_evidence_sha256={ev_hash}",
++    ))
++
++
++def expected_hmac(data_bytes):
++    """The seal value the kit writes: HMAC-SHA256, one-byte zero key, over data."""
++    import hashlib
++    import hmac
++    return hmac.digest(b'\0', data_bytes, hashlib.sha256)
++
++
++def verify_seal(stored_digest, data_bytes):
++    """Independently verify a seal over final emitted bytes.
++
++    Used after封装 to prove the sealed bytes were not changed. Returns True only
++    on exact match; any tamper (or a stale digest) fails closed.
++    """
++    if not isinstance(stored_digest, (bytes, bytearray)) or len(stored_digest) != 32:
++        raise IntegrityContractError('stored digest must be 32 bytes')
++    return bytes(stored_digest) == expected_hmac(data_bytes)

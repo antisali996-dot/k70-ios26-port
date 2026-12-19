@@ -1,0 +1,22 @@
+diff --git a/scripts/build-arm-driver.py b/scripts/build-arm-driver.py
+index b027a9b..d8dd522 100644
+--- a/scripts/build-arm-driver.py
++++ b/scripts/build-arm-driver.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env python3
+ """Compile the generic platform expert against the actual source-kernel ABI."""
+ import argparse
++import os
+ import json
+ import tomllib
+ from pathlib import Path
+@@ -98,6 +99,9 @@ if component == 'NativeUfs':
+                 '-DNATIVE_VERIFIED_BLOCK=1', '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-mgeneral-regs-only']
+ if component=='NativeOfflineGPU':
+     command += ['-I',str(ROOT/'drivers/VirtioMmioConsole')]
++if component == 'NativeAES' and os.environ.get('XNU_NATIVE_AES_OBS') == '1':
++    # Observation of the NativeAES start path; the provider itself is unchanged.
++    command += ['-DXNU_NATIVE_AES_OBS=1']
+ if component in ('NativeLegacyDisplay','NativeHidInput'):
+     command += ['-I', str(out)]
+ if component == 'NativeAdreno':

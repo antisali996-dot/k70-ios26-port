@@ -1,0 +1,86 @@
+--- a/bsd/net/dlil.c
++++ b/bsd/net/dlil.c
+@@ -51,6 +51,7 @@
+ #include <net/dlil.h>
+ #include <net/dlil_sysctl.h>
+ #include <net/dlil_var_private.h>
++#include <kern/boot_progress.h>
+ #include <net/if_arp.h>
+ #include <net/if_var_private.h>
+ #include <net/iptap.h>
+@@ -1594,6 +1595,7 @@
+ 	 * Create and start up the main DLIL input thread and the interface
+ 	 * detacher threads once everything is initialized.
+ 	 */
++	boot_progress_stage("DLILOBS: init enter");
+ 	dlil_incr_pending_thread_count();
+ 	(void) dlil_create_input_thread(NULL, dlil_main_input_thread, NULL);
+ 
+@@ -1618,13 +1620,17 @@
+ 	 */
+ 	lck_mtx_lock(&dlil_thread_sync_lock);
+ 	while (dlil_pending_thread_cnt != 0) {
+-		DLIL_PRINTF("%s: Waiting for all the create dlil kernel "
+-		    "threads to get scheduled at least once.\n", __func__);
++		switch (dlil_pending_thread_cnt) {
++		case 1: boot_progress_stage("DLILOBS: waiting cnt=1"); break;
++		case 2: boot_progress_stage("DLILOBS: waiting cnt=2"); break;
++		default: boot_progress_stage("DLILOBS: waiting cnt=other"); break;
++		}
+ 		(void) msleep(&dlil_pending_thread_cnt, &dlil_thread_sync_lock,
+ 		    (PZERO - 1), __func__, NULL);
+ 		LCK_MTX_ASSERT(&dlil_thread_sync_lock, LCK_ASSERT_OWNED);
+ 	}
+ 	lck_mtx_unlock(&dlil_thread_sync_lock);
++	boot_progress_stage("DLILOBS: init return all scheduled");
+ 	DLIL_PRINTF("%s: All the created dlil kernel threads have been "
+ 	    "scheduled at least once. Proceeding.\n", __func__);
+ }
+@@ -5587,12 +5593,19 @@
+ {
+ #pragma unused(v, wres)
+ 	ifnet_ref_t ifp;
++	static unsigned dlilobs_cont_seen;
++	if (!dlilobs_cont_seen) {
++		dlilobs_cont_seen = 1;
++		boot_progress_stage("DLILOBS: detacher cont enter");
++	}
+ 
+ 	dlil_if_lock();
+ 	if (__improbable(ifnet_detaching_embryonic)) {
++		boot_progress_stage("DLILOBS: detacher decr before");
+ 		ifnet_detaching_embryonic = FALSE;
+ 		/* there's no lock ordering constrain so OK to do this here */
+ 		dlil_decr_pending_thread_count();
++		boot_progress_stage("DLILOBS: detacher decr after");
+ 	}
+ 
+ 	for (;;) {
+@@ -5629,6 +5642,7 @@
+ ifnet_detacher_thread_func(void *v, wait_result_t w)
+ {
+ #pragma unused(v, w)
++	boot_progress_stage("DLILOBS: detacher func enter");
+ 	dlil_if_lock();
+ 	(void) assert_wait(&ifnet_delayed_run, THREAD_UNINT);
+ 	ifnet_detaching_embryonic = TRUE;
+--- a/bsd/net/dlil_input.c
++++ b/bsd/net/dlil_input.c
+@@ -31,6 +31,7 @@
+ #include <net/dlil_var_private.h>
+ #include <net/dlil.h>
+ #include <net/dlil_sysctl.h>
++#include <kern/boot_progress.h>
+ 
+ 
+ #define DLIL_EWMA(old, new, decay) do {                                 \
+@@ -1440,7 +1441,9 @@
+ 		lck_mtx_unlock(&inp->dlth_lock);
+ 
+ 		if (__improbable(embryonic)) {
++			boot_progress_stage("DLILOBS: main decr before");
+ 			dlil_decr_pending_thread_count();
++			boot_progress_stage("DLILOBS: main decr after");
+ 		}
+ 
+ 		/*

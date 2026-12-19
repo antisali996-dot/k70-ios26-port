@@ -1,0 +1,28 @@
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3586,8 +3586,24 @@
+ void
+ vm_kernel_addrhide(
+ 	vm_offset_t addr,
+ 	vm_offset_t *hide_addr)
+ {
++#if DEBUG || DEVELOPMENT
++	/*
++	 * The 23G90 kernelcache is a RELEASE build: its vm_kernel_addrhide() takes
++	 * the RELEASE arm of VM_KERNEL_ADDRHIDE, i.e. it returns 0 for a non-slid
++	 * address. The donor kexts were compiled against that contract, and the
++	 * prelink binds their call sites to this entry, so a DEVELOPMENT native
++	 * kernel has to keep it. A DEVELOPMENT build would otherwise hand them a
++	 * stripped pointer where they expect NULL.
++	 *
++	 * Only this entry point changes: VM_KERNEL_ADDRHIDE keeps its DEVELOPMENT
++	 * behaviour for every other caller, and the RELEASE build of this file is
++	 * untouched.
++	 */
++	*hide_addr = VM_KERNEL_IS_SLID(addr) ? __DO_UNSLIDE(addr) : (vm_address_t)0;
++#else
+ 	*hide_addr = VM_KERNEL_ADDRHIDE(addr);
++#endif
+ }
+ 

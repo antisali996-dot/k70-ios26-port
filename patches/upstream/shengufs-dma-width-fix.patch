@@ -1,0 +1,41 @@
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -115,7 +115,7 @@
+   gRootDiagnostic.sense = 0;
+   uint8_t *utrd = slot.utrd;
+   uint64_t ucdPhys = slot.ucdPhys;
+-  uint32_t *words = reinterpret_cast<uint32_t *> (utrd);
++  volatile uint32_t *words = reinterpret_cast<volatile uint32_t *> (utrd);
+   for (unsigned index = 0; index < 8; index++) {
+     words[index] = 0;
+   }
+@@ -128,7 +128,7 @@
+   const unsigned entries = dataBytes ? (prds ? prds : 1U) : 0U;
+   words[7] = entries | ((kPrdtOffset >> 2) << 16);
+   if (dataBytes) {
+-    uint32_t *table = reinterpret_cast<uint32_t *> (slot.ucd + kPrdtOffset);
++    volatile uint32_t *table = reinterpret_cast<volatile uint32_t *> (slot.ucd + kPrdtOffset);
+     uint64_t sum = 0;
+     for (unsigned i = 0; i < entries; ++i) {
+       const uint64_t address = prds ? prd[i].addr : slot.dataPhys;
+@@ -198,7 +198,7 @@
+     recordTransport (kIOReturnIOError, 15);
+     return false;
+   }
+-  uint32_t *words = reinterpret_cast<uint32_t *> (slot.ucd);
++  volatile uint32_t *words = reinterpret_cast<volatile uint32_t *> (slot.ucd);
+   for (unsigned index = 0; index < (kPrdtOffset + 16) / 4; index++) {
+     words[index] = 0;
+   }
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1125,7 +1125,8 @@
+     dma->release ();
+     return nullptr;
+   }
+-  bzero (*virt, bytes);
++  volatile uint8_t *zero = *virt;
++  for (uint32_t index = 0; index < bytes; ++index) zero[index] = 0;
+   cacheCivac (*virt, bytes);
+   return dma;
+ }

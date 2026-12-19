@@ -1,0 +1,18 @@
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -1998,7 +1998,14 @@
+ 	while (paddr < end) {
+ 		pt_entry_t *ptep = pmap_pte(kernel_pmap, vaddr);
+ 		if (ptep == PT_ENTRY_NULL) {
+-			panic("pmap_map_bd");
++			extern vm_offset_t k70_diag_iomap_caller;
++			panic("pmap_bd va=%#llx pa=%#llx end=%#llx opt=%x "
++			    "lo=%#llx hi=%#llx io=%#llx lr=%p",
++			    (unsigned long long)vaddr, (unsigned long long)paddr,
++			    (unsigned long long)end, (unsigned)options,
++			    (unsigned long long)kernel_pmap->min, (unsigned long long)kernel_pmap->max,
++			    (unsigned long long)k70_diag_iomap_caller,
++			    __builtin_return_address(0));
+ 		}
+ 
+ 		/**

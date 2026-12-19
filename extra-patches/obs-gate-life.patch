@@ -1,0 +1,43 @@
+--- a/osfmk/kern/locks.c
++++ b/osfmk/kern/locks.c
+@@ -3523,11 +3523,19 @@
+  *
+  */
+ void
++k70_life_call(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t);
++void k70_life_done(uint32_t, uint64_t);
++__attribute__((noinline))
++void
+ lck_mtx_gate_close(__assert_only lck_mtx_t *lock, gate_t *gate)
+ {
++	uint64_t k70_self = (uint64_t)(uintptr_t)current_thread();
++	uint64_t k70_tid = (uint64_t)thread_tid(current_thread());
++	uint64_t k70_caller = (uint64_t)(uintptr_t)__builtin_return_address(0);
+ 	LCK_MTX_ASSERT(lock, LCK_MTX_ASSERT_OWNED);
+-
+-	return gate_close(gate);
++	k70_life_call(0u, (uint64_t)(uintptr_t)gate, k70_self, k70_tid, k70_caller);
++	gate_close(gate);
++	k70_life_done(0u, (uint64_t)(uintptr_t)gate);
+ }
+ 
+ /*
+@@ -3543,12 +3551,17 @@
+  *             The current thread must be the holder of the gate.
+  *
+  */
++__attribute__((noinline))
+ void
+ lck_mtx_gate_open(__assert_only lck_mtx_t *lock, gate_t *gate)
+ {
++	uint64_t k70_self = (uint64_t)(uintptr_t)current_thread();
++	uint64_t k70_tid = (uint64_t)thread_tid(current_thread());
++	uint64_t k70_caller = (uint64_t)(uintptr_t)__builtin_return_address(0);
+ 	LCK_MTX_ASSERT(lock, LCK_MTX_ASSERT_OWNED);
+-
++	k70_life_call(1u, (uint64_t)(uintptr_t)gate, k70_self, k70_tid, k70_caller);
+ 	gate_open(gate);
++	k70_life_done(1u, (uint64_t)(uintptr_t)gate);
+ }
+ 
+ /*

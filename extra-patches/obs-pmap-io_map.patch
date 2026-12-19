@@ -1,0 +1,19 @@
+--- a/osfmk/arm/io_map.c
++++ b/osfmk/arm/io_map.c
+@@ -59,6 +59,7 @@
+ #include <san/kasan.h>
+ 
+ extern vm_offset_t virtual_space_start;     /* Next available kernel VA */
++vm_offset_t k70_diag_iomap_caller;
+ 
+ /*
+  * Allocate and map memory for devices that may need to be mapped before
+@@ -75,6 +76,8 @@
+ 	vm_offset_t start_offset = phys_addr - trunc_page(phys_addr);
+ 	vm_offset_t alloc_size   = round_page(size + start_offset);
+ 	vm_offset_t start;
++
++	k70_diag_iomap_caller = (vm_offset_t)__builtin_return_address(0);
+ 
+ 	phys_addr = trunc_page(phys_addr);
+ 	if (startup_phase < STARTUP_SUB_KMEM) {

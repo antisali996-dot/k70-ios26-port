@@ -1,0 +1,35 @@
+diff --git a/fileset_layout.py b/fileset_layout.py
+index 28b899d..94b6f66 100644
+--- a/fileset_layout.py
++++ b/fileset_layout.py
+@@ -266,11 +266,20 @@ def relocate_native(data, layout):
+     native, base = layout.native, layout.cache.base
+     fixups = native.fixups()
+     pointers, counts, written = {}, Counter(), set()
++    # N_ABS symbols (the reviewed IOAESAccelerator bindings) carry an absolute
++    # address that already names the final collection location of a retained
++    # method. They are not native code and must NOT be slid again: doing so would
++    # push the subclass vtable entries past every segment.
++    absolute_targets = set(native.absolute_symbols().values())
+     for kind, si, so, ti, to in split_references(native):
+         source = layout.section_address(si, so)
+         target = layout.section_address(ti, to)
+         new_source = layout.section_address(si, so, True)
+         new_target = layout.section_address(ti, to, True)
++        # Absolute bindings name final collection addresses, not native text.
++        # Never slide them again, regardless of the split-segment kind.
++        if target in absolute_targets:
++            new_target = target
+         width = 8 if kind in (2, 4, 13) else 4
+         at = new_source - base
+         original = int.from_bytes(native.read(source, width), 'little')
+@@ -328,6 +337,8 @@ def relocate_native(data, layout):
+     for site, pointer in fixups.items():
+         new_site = layout.translate(site)
+         if new_site not in pointers:
+-            pointers[new_site] = (layout.translate(pointer[0]),) + pointer[1:]
++            target = pointer[0]
++            new_target = target if target in absolute_targets else layout.translate(target)
++            pointers[new_site] = (new_target,) + pointer[1:]
+             counts['pointers_without_split_record'] += 1
+     return pointers, counts

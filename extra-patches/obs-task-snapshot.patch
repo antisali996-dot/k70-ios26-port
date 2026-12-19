@@ -1,0 +1,217 @@
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -113,6 +113,8 @@
+ #include <kern/thread.h>
+ #include <kern/coalition.h>
+ #include <kern/zalloc.h>
++#include <kern/boot_progress.h>
++#include <kern/thread_call.h>
+ #include <kern/kalloc.h>
+ #include <kern/kern_cdata.h>
+ #include <kern/processor.h>
+@@ -10881,3 +10883,195 @@
+ 
+ 	task_unlock(task);
+ }
++
++/* K70: locate the gate holder thread by address in a bounded set of tasks.
++ * Only compares addresses under the task lock; takes a thread reference on a
++ * hit, releases the task lock, then samples scalar thread fields. Never
++ * dereferences the raw holder value directly. */
++static void
++k70_find_holder(uint64_t H, uint64_t pid1_task_addr)
++{
++	extern void k70_obs_append(const char *line);
++	char ln[49];
++	task_t tasks[2];
++	unsigned nt = 0;
++	if (pid1_task_addr != 0) tasks[nt++] = (task_t)(uintptr_t)pid1_task_addr;
++	tasks[nt++] = kernel_task;   /* task.c:212, declared task.h:1529 */
++
++	for (unsigned ti = 0; ti < nt; ti++) {
++		task_t t = tasks[ti];
++		if (t == NULL) continue;
++		if (!task_lock_try(t)) {
++			k70_obs_append("HT TASK_BUSY"); continue;
++		}
++		uint32_t total = t->thread_count;
++		unsigned visited = 0;
++		thread_t hit = NULL;
++		thread_t th;
++		queue_iterate(&t->threads, th, thread_t, task_threads) {
++			if (visited++ >= 256) { k70_obs_append("HT SCAN_CAP"); break; }
++			if ((uint64_t)(uintptr_t)th == H) { hit = th; thread_reference(th); break; }
++		}
++		unsigned seen = visited;
++		task_unlock(t);
++		if (hit == NULL) {
++			snprintf(ln, sizeof(ln), "HT NOT_FOUND total=%u seen=%u t=%u",
++			    total, seen, ti); k70_obs_append(ln);
++			continue;
++		}
++		uint32_t tid = thread_tid(hit);
++		spl_t s = splsched();
++		if (simple_lock_try(&hit->sched_lock, &thread_lck_grp)) {
++			uint32_t st = hit->state;
++			uint64_t w = (uint64_t)(uintptr_t)hit->wait_event;
++			uint64_t c = (uint64_t)(uintptr_t)hit->continuation;
++			thread_unlock(hit); splx(s);
++			snprintf(ln, sizeof(ln), "HT FOUND t=%u tid=%u st=%x", ti, tid, st);
++			k70_obs_append(ln);
++			snprintf(ln, sizeof(ln), "HT W %016llx", (unsigned long long)w);
++			k70_obs_append(ln);
++			snprintf(ln, sizeof(ln), "HT C %016llx", (unsigned long long)c);
++			k70_obs_append(ln);
++		} else {
++			splx(s);
++			k70_obs_append("HT TLOCK_BUSY");
++		}
++		thread_deallocate(hit);
++		return;   /* found once */
++	}
++}
++
++
++/* BSD process accessors: forward declarations only (avoid BSD header clashes
++ * in this Mach-layer TU). proc_t/task_t come from kern_types.h. */
++extern proc_t proc_find(int);
++extern void   proc_rele(proc_t);
++extern task_t proc_task(proc_t);
++
++void k70_pid1_obs_arm(void);
++
++/* K70 PID1 liveness: two bounded snapshots of the current PID1 thread set.
++ * Prints raw per-thread syscall counters (syscalls_unix/mach) so an external
++ * reader can compare the same TID across snapshots: a positive delta means
++ * that thread entered the EL0 SVC path during the interval. No historical
++ * table is kept here; pairing is done by (task address, TID) off-device. */
++static thread_call_t k70_p1_tc;
++static uint64_t k70_p1_dl45;
++static volatile uint32_t k70_p1_ticks;
++
++static void
++k70_p1_line(const char *tag, uint32_t v)
++{
++	char ln[49];
++	snprintf(ln, sizeof(ln), "%s %u", tag, v);
++	k70_obs_append(ln);
++}
++
++static void
++k70_p1_hex(const char *tag, uint64_t v)
++{
++	char ln[49];
++	snprintf(ln, sizeof(ln), "%s %016llx", tag, (unsigned long long)v);
++	k70_obs_append(ln);
++}
++
++static void
++k70_p1_snapshot(uint32_t gen)
++{
++	char ln[49];
++	proc_t p = proc_find(1);
++	if (p == NULL) { k70_obs_append("SN NO_PID"); return; }
++	task_t t = proc_task(p);
++	if (t == NULL) { k70_obs_append("SN NO_TASK"); proc_rele(p); return; }
++	task_reference(t);
++	proc_rele(p);
++
++	k70_obs_append(gen == 1u ? "SN1 BEGIN" : "SN2 BEGIN");
++	k70_p1_hex("SN p", (uint64_t)(uintptr_t)p);
++	k70_p1_hex("SN task", (uint64_t)(uintptr_t)t);
++
++	if (!task_lock_try(t)) {
++		k70_obs_append("SN TASK_BUSY");
++		task_deallocate(t);
++		return;
++	}
++	int n = 0;
++	thread_t th;
++	queue_iterate(&t->threads, th, thread_t, task_threads) {
++		if (n >= 4) { k70_obs_append("SN TRUNC"); break; }
++		n++;
++		thread_reference(th);
++		spl_t s = splsched();
++		if (simple_lock_try(&th->sched_lock, &thread_lck_grp)) {
++			uint32_t st = th->state;
++			uint32_t u = th->syscalls_unix;
++			uint32_t m = th->syscalls_mach;
++			uint64_t w = (uint64_t)(uintptr_t)th->wait_event;
++			uint64_t c = (uint64_t)(uintptr_t)th->continuation;
++			uint32_t tid = thread_tid(th);
++			thread_unlock(th);
++			splx(s);
++			k70_p1_line(gen == 1u ? "S1.0 tid" : "S2.0 tid", tid);
++			k70_p1_hex(gen == 1u ? "S1.0 TH" : "S2.0 TH",
++			    (uint64_t)(uintptr_t)th);   /* thread addr: compare to GT holder H */
++			k70_p1_line(gen == 1u ? "S1.0 st" : "S2.0 st", st);
++			k70_p1_line(gen == 1u ? "S1.0 U" : "S2.0 U", u);
++			k70_p1_line(gen == 1u ? "S1.0 M" : "S2.0 M", m);
++			k70_p1_hex(gen == 1u ? "S1.0 W" : "S2.0 W", w);
++			k70_p1_hex(gen == 1u ? "S1.0 C" : "S2.0 C", c);
++			char nm[32]; nm[0] = 0;
++			thread_get_thread_name(th, nm);
++			snprintf(ln, sizeof(ln), "%s %.20s",
++			    gen == 1u ? "S1.0 N" : "S2.0 N", nm);
++			k70_obs_append(ln);
++		} else {
++			splx(s);
++			k70_obs_append("SN TLOCK_BUSY");
++		}
++		thread_deallocate(th);
++	}
++	task_unlock(t);
++	task_deallocate(t);
++	{ extern void k70_bc_dump(void); k70_bc_dump(); }
++	/* Locate the gate holder by address, bounded to PID1 task + kernel_task. */
++	{
++		extern bool k70_gate_holder_for(uint64_t, uint64_t, uint64_t *,
++		    uint64_t *, uint64_t *);
++		uint64_t H = 0, G = 0, SQ = 0;
++		if (k70_gate_holder_for((uint64_t)(uintptr_t)t, 211u, &H, &G, &SQ) && H != 0) {
++			k70_p1_hex("HT H", H);
++			k70_p1_hex("HT G", G);
++			k70_find_holder(H, 0u);   /* PID1 threads already sampled above; check kernel_task */
++		} else {
++			k70_obs_append("HT NO_MATCH");
++		}
++	}
++	k70_obs_append(gen == 1u ? "SN1 END" : "SN2 END");
++}
++
++static void
++k70_p1_tick(thread_call_param_t a, thread_call_param_t b)
++{
++	(void)a; (void)b;
++	uint32_t tick = __atomic_add_fetch(&k70_p1_ticks, 1, __ATOMIC_RELAXED);
++	k70_p1_snapshot(tick);
++	if (tick == 1u) {
++		thread_call_enter_delayed(k70_p1_tc, k70_p1_dl45);
++	}
++}
++
++void
++k70_pid1_obs_arm(void)
++{
++	static uint32_t armed;
++	if (armed != 0u) return;
++	armed = 1u;
++	k70_p1_tc = thread_call_allocate_with_options(k70_p1_tick, NULL,
++	    THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
++	if (k70_p1_tc == NULL) { k70_obs_append("SN TC_FAIL"); return; }
++	uint64_t d15 = 0, d45 = 0;
++	clock_interval_to_deadline(15, NSEC_PER_SEC, &d15);
++	clock_interval_to_deadline(45, NSEC_PER_SEC, &d45);
++	k70_p1_dl45 = d45;
++	thread_call_enter_delayed(k70_p1_tc, d15);
++}
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9103,6 +9103,7 @@
+ void
+ load_init_program(proc_t p)
+ {
++	{ extern void k70_pid1_obs_arm(void); k70_pid1_obs_arm(); }
+ 	boot_progress_stage("load_init_program enter");
+ 	uint32_t i;
+ 	int error;

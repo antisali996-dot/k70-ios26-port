@@ -1,0 +1,23 @@
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -744,8 +744,18 @@
+ {
+ 	kern_return_t ret = KERN_NOT_FOUND;
+ 
+-	/* Validate the query type preemptively */
+-	if (query_type >= kTCQueryTypeTotal) {
++	/* Validate the query type preemptively.
++	 * K70: the pinned 23G90 donor AMFI TrustCache interface reports version 4
++	 * and its query callback has a verified valid type-3 search branch, but
++	 * this XNU build's kTCQueryTypeTotal (old external header) is 3.  Allow
++	 * exactly type 3 for that pinned version; all other out-of-range types
++	 * keep the original rejection. The real library still validates.
++	 */
++	const bool query3_compat =
++	    query_type == (TCQueryType_t)3 &&
++	    amfi != NULL &&
++	    amfi->TrustCache.version == 4;
++	if (query_type >= kTCQueryTypeTotal && !query3_compat) {
+ 		printf("unable to query trust cache: invalid query type: %u\n", query_type);
+ 		return KERN_INVALID_ARGUMENT;
+ 	}

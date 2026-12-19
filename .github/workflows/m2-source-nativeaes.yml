@@ -1,0 +1,708 @@
+name: k70-ios26-source-nativeaes
+
+# M2: build a self-built arm64e XNU, prelink it against the 23G90 donor kernelcache,
+# and pack a boot.img that can carry it. macOS is required:
+#   UniXNU/scripts/unixnu/kernel.py:254  tool("xcodebuild", "the kernel step builds with the Xcode iphoneos SDK")
+# and the build passes SDKROOT=iphoneos with -miphoneos-version-min=$UNIXNU_IOS_VERSION.
+#
+# ios_version in the profile is the DEPLOYMENT TARGET (-miphoneos-version-min), not the
+# donor build number. Profiles use <major>.0, so this one uses 26.0; the donor label 23G90 / 26.6.2 lives in [ipsw] and never
+# becomes a compiler floor. The runner therefore only has to carry an SDK >= 26.0, which
+# macos-26 + Xcode 26.6 (SDK 26.5) satisfies.
+
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: Steps to build
+        type: choice
+        options:
+          - kernel
+          - kernel payload
+        default: kernel
+      xcode:
+        description: Xcode version under /Applications/Xcode_<version>.app
+        default: "26.6"
+      policies_run_id:
+        description: >-
+          Run id of the successful "k70-ios26-policies" job whose artifact carries the
+          23G90 owner-signed policies. build/verified-root-23G90/ must be present or
+          build-sheng-source-storage.py refuses to build the ShengUfs archive.
+        required: true
+        default: "46261660656"
+
+env:
+  UNIXNU_PIN:    18ff86afcb26764c80d18e76bc3189da05a18371
+  PROFILE_DIR:   ios-26.6.2-23G90-iphone18_3
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    # macos-26 is arm64 and carries the Xcode 26 line this build targets.
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Checkout UniXNU at a pinned commit, with submodules
+        run: |
+          set -euo pipefail
+          git init -q UniXNU
+          git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C UniXNU fetch -q --depth 1 origin "$UNIXNU_PIN"
+          git -C UniXNU checkout -q FETCH_HEAD
+          test "$(git -C UniXNU rev-parse HEAD)" = "$UNIXNU_PIN" || { echo "UniXNU not at pin"; exit 1; }
+          git -C UniXNU submodule update -q --init --recursive --depth 1
+          echo "DarwinBoot: $(git -C UniXNU/drivers/DarwinBoot rev-parse HEAD)"
+
+      - name: Use this repository as the board repository
+        run: |
+          set -euo pipefail
+          # This repository IS the board repository: board.toml sits at its root and
+          # the recipes read it through -D ../UniXNU-vermeer. Expose a stable path
+          # beside the UniXNU checkout instead of fetching a second copy.
+          test -f "$GITHUB_WORKSPACE/board.toml" || { echo "board.toml missing"; exit 1; }
+          git init -q UniXNU-vermeer
+          git -C UniXNU-vermeer remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C UniXNU-vermeer fetch -q --depth 1 origin "$GITHUB_SHA"
+          git -C UniXNU-vermeer checkout -q FETCH_HEAD
+          echo "board repo: $(git -C UniXNU-vermeer rev-parse HEAD)"
+
+      - name: Inject K70 diagnostic overlay patches (CI1)
+        run: |
+          set -euo pipefail
+          # The six overlay patches were generated against the FULL 75-patch
+          # post-series tree and locally verified to apply in order. Append
+          # them to the device patch series (applied last) and copy files in.
+          for p in $(cat extra-patches/series-extra); do
+            cp "extra-patches/$p" "UniXNU-vermeer/patches/xnu/$p"
+            echo "$p" >> UniXNU-vermeer/patches/xnu/series
+          done
+          echo "--- device series tail ---"
+          tail -8 UniXNU-vermeer/patches/xnu/series
+          sha256sum extra-patches/*.patch
+
+      - name: Install the 23G90 profile into UniXNU (whole directory)
+        run: |
+          set -euo pipefail
+          # profiles.py:resolve_os() only accepts directory names under profiles/os, and
+          # board.toml [kernel].config_fragments asks for os:configs/ipados.config and the
+          # patch series asks for os:patches/xnu/series. Copying only profile.toml makes
+          # `unixnu defconfig` fail with "configuration fragment missing".
+          SRC="profiles/os/$PROFILE_DIR"
+          DST="UniXNU/profiles/os/$PROFILE_DIR"
+          test -d "$SRC" || { echo "profile directory missing: $SRC"; exit 1; }
+          echo "--- source tree ---"
+          find "$SRC" -type f | sort
+          rm -rf "$DST"
+          mkdir -p "$(dirname "$DST")"
+          cp -R "$SRC" "$DST"
+          echo "--- installed tree ---"
+          find "$DST" -type f | sort
+          echo
+          echo "--- required files ---"
+          for f in profile.toml configs/ipados.config patches/xnu/series; do
+            test -f "$DST/$f" || { echo "MISSING: $DST/$f"; exit 1; }
+            printf "  ok %s\n" "$f"
+          done
+          echo
+          grep -E '^"(name|ios_version|xnu_version|darwin|arch)"' "$DST/profile.toml"
+      - name: Point the board at the iPhone profile
+        run: |
+          set -euo pipefail
+          cd UniXNU-vermeer
+          # board.toml [board] os_profile selects the donor; the iPad reference value
+          # cannot describe an iPhone restore image.
+          python3 - <<"PY"
+          import re, os
+          from pathlib import Path
+          p = Path("board.toml")
+          text = p.read_text()
+          want = os.environ["PROFILE_DIR"]
+          before = re.search(r'^os_profile\s*=\s*"([^"]*)"', text, re.M)
+          print("os_profile before:", before.group(1) if before else "(missing)")
+          if before is None:
+              raise SystemExit("board.toml has no os_profile line")
+          if before.group(1) == want:
+              print("os_profile already", want)
+          else:
+              p.write_text(re.sub(r'^os_profile\s*=\s*"[^"]*"', 'os_profile = "%s"' % want,
+                                  text, count=1, flags=re.M))
+              print("os_profile rewritten to", want)
+          after = re.search(r'^os_profile\s*=\s*"([^"]*)"', p.read_text(), re.M)
+          print("os_profile after: ", after.group(1))
+
+          # emit_prelink.py accepts --fileset-reference: a symbol-bearing RELEASE comparison
+          # kernel. build-fileset-release-reference.py already produces it, but nothing passes
+          # it, so the matcher pairs by address and shape only. kernel.py appends
+          # [kernel.prelink].extra_args verbatim and runs the prelink with cwd=ctx.tree, which
+          # is why the relative path below resolves.
+          text = p.read_text()
+          if "fileset-reference" in text:
+              print("extra_args already present")
+          else:
+              marker = "[kernel.prelink]"
+              if marker not in text:
+                  raise SystemExit("[kernel.prelink] missing from board.toml")
+              extra = ('extra_args = ["--fileset-reference", '
+                       '"build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf"]' + chr(10))
+              text = text.replace(marker + chr(10), marker + chr(10) + extra, 1)
+              p.write_text(text)
+              print("added --fileset-reference to [kernel.prelink].extra_args")
+          import tomllib
+          parsed = tomllib.loads(p.read_text())
+          pre = parsed["kernel"]["prelink"]
+          print("roots:", len(pre["roots"]))
+          print("extra_args:", pre.get("extra_args"))
+          PY
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          brew install llvm lld mtools dtc
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Survey the image toolchain (never fails)
+        if: always()
+        # Actions runs this step with `bash --noprofile --norc -eo pipefail {0}`, so
+        # `set -uo pipefail` alone would NOT remove -e: a failing command substitution
+        # aborts the script before the next printf. Turn -e off explicitly.
+        shell: bash {0}
+        run: |
+          set +e
+          set +u
+          set +o pipefail
+          echo "shell flags now: -$(echo $-)"
+          sw_vers
+          uname -m
+          echo
+          echo "=== selected DEVELOPER_DIR ==="
+          echo "  ${DEVELOPER_DIR:-<unset>}"
+          if [ -d "${DEVELOPER_DIR:-/nonexistent}" ]; then
+            echo "  exists: yes"
+          else
+            echo "  exists: NO — listing what is installed instead of switching silently"
+            ls -d /Applications/Xcode*.app 2>/dev/null
+            exit 1
+          fi
+          echo
+          echo "=== every Xcode on the image (each with its own DEVELOPER_DIR) ==="
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app" ] || continue
+            name=${app##*/}
+            dev="$app/Contents/Developer"
+            # Capture fully, then take the first line: a `| head -1` would add a
+            # SIGPIPE failure point to the pipe.
+            xc_all=$(DEVELOPER_DIR="$dev" xcodebuild -version 2>&1); xc_rc=$?
+            sdk_all=$(DEVELOPER_DIR="$dev" xcrun --sdk iphoneos --show-sdk-version 2>&1); sdk_rc=$?
+            xc=$(printf "%s\n" "$xc_all" | sed -n 1p)
+            echo "  $name | rc(xcodebuild)=$xc_rc rc(xcrun)=$sdk_rc | ${xc:-<no output>} | iPhoneOS SDK ${sdk_all:-<no output>}"
+          done
+          echo
+          echo "=== what the gate will use ==="
+          xc_all=$(xcodebuild -version 2>&1); echo "  xcodebuild -version rc=$?"; printf "%s\n" "$xc_all" | sed "s/^/    /"
+          sdk_v=$(xcrun --sdk iphoneos --show-sdk-version 2>&1); echo "  --show-sdk-version rc=$? -> ${sdk_v:-<none>}"
+          sdk_p=$(xcrun --sdk iphoneos --show-sdk-path 2>&1);    echo "  --show-sdk-path    rc=$? -> ${sdk_p:-<none>}"
+          echo
+          echo "=== host tools ==="
+          for tool in git make clang cmake ninja unifdef ld.lld mformat mcopy dtc xcodebuild python3; do
+            p=$(command -v "$tool" 2>/dev/null)
+            echo "  $tool: ${p:-MISSING}"
+          done
+          echo
+          echo "=== disk ==="
+          df -h "$GITHUB_WORKSPACE" 2>/dev/null | tail -2
+          exit 0
+      - name: Gate on the deployment target from the profile
+        shell: bash {0}
+        run: |
+          set +e
+          # Verify the directory, the compiler and the SDK by path, as the review asked.
+          [ -d "${DEVELOPER_DIR:-/nonexistent}" ] || { echo "DEVELOPER_DIR missing: ${DEVELOPER_DIR:-<unset>}"; ls -d /Applications/Xcode*.app; exit 1; }
+          echo "DEVELOPER_DIR = $DEVELOPER_DIR"
+          echo -n "xcodebuild     = "; xcodebuild -version 2>&1 | sed -n 1p
+          SDK=$(xcrun --sdk iphoneos --show-sdk-version 2>&1) || { echo "cannot read the SDK version"; exit 1; }
+          SDKPATH=$(xcrun --sdk iphoneos --show-sdk-path 2>&1) || { echo "cannot read the SDK path"; exit 1; }
+          echo "SDK version    = $SDK"
+          echo "SDK path       = $SDKPATH"
+          [ -d "$SDKPATH" ] || { echo "SDK path does not exist"; exit 1; }
+          PROFILE="profiles/os/$PROFILE_DIR/profile.toml"
+          test -f "$PROFILE" || { echo "profile missing: $PROFILE"; exit 1; }
+          echo "--- profile fields ---"
+          grep -E '^"(ios_version|xnu_version|darwin|arch)"' "$PROFILE"
+          echo
+          python3 - "$SDK" "$PROFILE" <<"PY"
+          import sys, tomllib
+          from pathlib import Path
+          sdk = sys.argv[1]
+          data = tomllib.loads(Path(sys.argv[2]).read_text())
+          have = tuple(int(x) for x in sdk.split(".")[:2])
+          ios_version = data["os"]["ios_version"]
+          need = tuple(int(x) for x in ios_version.split(".")[:2])
+          print("profile ios_version =", ios_version, "-> deployment floor", need)
+          print("runner iPhoneOS SDK =", have)
+          if have < need:
+              sys.exit("runner SDK %s is older than the profile deployment target %s" % (have, need))
+          print("SDK satisfies the deployment target")
+          print("donor label:", data["ipsw"]["build"], "/", data["ipsw"]["version"], "(a source label, not a compiler floor)")
+          PY
+      - name: Use the bundled 23G90 owner policies
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          # Policies matching the key embedded by the recorded kernel build (trusted-key
+          # sha256 3988d294..., from the k70-ios26-policies artifact of run 48494969349).
+          # Bundled in this private rebuild so it does not depend on another repo's artifacts.
+          rm -rf policies-ready
+          mkdir -p policies-ready
+          cp -R policies-bundled/OS policies-bundled/SystemOS policies-ready/
+          find policies-ready -type f -exec ls -l {} \;
+
+      - name: Install the reviewed 23G90 anchors into the prelink kit
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          # fileset_match.py:327 scans kits/XnuPrelink/fixtures/fileset-*-symbols.json and only
+          # accepts a record whose inputs match the pinned kernelcache and entry, so this file
+          # is inert for any other donor.
+          DEST=kits/XnuPrelink/fixtures
+          test -d "$DEST" || { echo "missing $DEST"; exit 1; }
+          cp "$GITHUB_WORKSPACE/fixtures/fileset-23G90-symbols.json" "$DEST/"
+          ls -l "$DEST"
+          python3 - <<"PY"
+          import json
+          from pathlib import Path
+          rec = json.loads(Path("kits/XnuPrelink/fixtures/fileset-23G90-symbols.json").read_text())
+          want = ("a17cd978b8c20c5a1099d2bbd5a142e5cbc80f36fc85a6676d4b7fa9ea7d6165", "com.apple.kernel")
+          got = (rec["inputs"]["kernelcache_sha256"], rec["inputs"]["entry"])
+          print("inputs match:", got == want)
+          print("functions:", len(rec["functions"]))
+          for f in rec["functions"]:
+              print("  ", f["original"], f["original_size"], f["native_symbol"])
+          if got != want:
+              raise SystemExit("fixture inputs do not match this donor")
+          PY
+
+      - name: Enable SoftwareAES on the source baseline
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          # 1) Rebuilt IOAESAccelerator bindings (this device's donor, 23G90) plus the
+          #    qualified crypto-bootstrap guard extension. Reviewed evidence, not a
+          #    silent relaxation -- the patch body states the three qualifications.
+          git apply --check "$GITHUB_WORKSPACE/patches/provider/source-nativeaes.patch"
+          git apply "$GITHUB_WORKSPACE/patches/provider/source-nativeaes.patch"
+          echo "bindings sha: $(shasum -a 256 scripts/data/native-aes-original-bindings.S | awk '{print $1}')"
+          echo "set lines: $(grep -c '^[.]set' scripts/data/native-aes-original-bindings.S)"
+          echo "guard: $(grep -c 'Qualifying combinations' scripts/build-xnu-4k-baseline.sh)"
+          # 1b) CONTROL RUN: the N_ABS prelink fix is intentionally NOT applied so the
+          #     only remaining variable versus the good baseline is the rebuilt bindings.
+          echo "prelink abs fix: disabled (control run)"
+          # 1c) NativeAES start-path observation (enter / crypto check / super start / KAT / register).
+          (cd drivers/SoftwareAES && git apply --check "$GITHUB_WORKSPACE/patches/provider/nativeaes-obs.patch")
+          (cd drivers/SoftwareAES && git apply "$GITHUB_WORKSPACE/patches/provider/nativeaes-obs.patch")
+          echo "nativeaes obs: $(grep -c 'NAES_OBS' drivers/SoftwareAES/NativeAES.cpp)"
+          # 1d) The provider object is compiled by build-arm-driver.py, not by the XNU
+          #     makefile, so the observation macro has to be added there too.
+          git apply --check "$GITHUB_WORKSPACE/patches/provider/armdriver-obs.patch"
+          git apply "$GITHUB_WORKSPACE/patches/provider/armdriver-obs.patch"
+          echo "arm-driver obs: $(grep -c 'XNU_NATIVE_AES_OBS' scripts/build-arm-driver.py)"
+          # 2) Turn the provider on while keeping CRYPTO_BOOTSTRAP=source.
+          DC="$GITHUB_WORKSPACE/UniXNU-vermeer/configs/vermeer_defconfig"
+          grep -n 'CONFIG_XNU_CRYPTO_BOOTSTRAP' "$DC"
+          python3 -c "import sys,pathlib; p=pathlib.Path(sys.argv[1]); t=p.read_text(); assert 'CONFIG_XNU_CRYPTO_BOOTSTRAP=\\\"source\\\"' in t, 'source baseline changed'; t=t.replace('CONFIG_XNU_CRYPTO_BOOTSTRAP=\\\"source\\\"','CONFIG_XNU_NATIVE_AES=y\nCONFIG_XNU_NATIVE_AES_OBS=y\nCONFIG_XNU_CRYPTO_BOOTSTRAP=\\\"source\\\"',1) if 'CONFIG_XNU_NATIVE_AES=y' not in t else t; p.write_text(t)" "$DC"
+          grep -nE 'NATIVE_AES|CRYPTO_BOOTSTRAP' "$DC"
+          # 3) Add the SoftwareAES component to the board archives/include lists,
+          #    exactly as the prelinked path does. Without this the AES archive is
+          #    never built and build-xnu-4k-baseline.sh line 814 fails closed.
+          BT="$GITHUB_WORKSPACE/UniXNU-vermeer/board.toml"
+          python3 - "$BT" <<"PYEOF"
+          import sys, pathlib
+          p = pathlib.Path(sys.argv[1]); t = p.read_text(); out = t
+          inc = [l for l in out.splitlines() if l.startswith("include =")]
+          assert inc, "include anchor missing"
+          if "SoftwareAES" not in inc[0]:
+              out = out.replace(inc[0], inc[0].replace('"ArmCpu",', '"ArmCpu", "SoftwareAES",', 1), 1)
+          arc_old = '"component:RamBlock", "build-fileset-release-reference.py --tree . --lto"'
+          arc_new = '"component:RamBlock", "component:SoftwareAES", "build-software-aes-bindings.py", "build-fileset-release-reference.py --tree . --lto"'
+          if arc_old in out:
+              out = out.replace(arc_old, arc_new, 1)
+          elif '"component:SoftwareAES"' not in out:
+              raise SystemExit("archives anchor missing")
+          if out != t: p.write_text(out)
+          print("SoftwareAES in include:", "SoftwareAES" in [l for l in out.splitlines() if l.startswith("include =")][0])
+          print("SoftwareAES in archives:", '"component:SoftwareAES"' in out)
+          PYEOF
+          grep -n "SoftwareAES" "$BT" | head -4
+          # 4) Diagnostic: record the exact link inputs this combination resolves to,
+          #    so the pure-source and source+AES runs can be diffed on ld command,
+          #    archive symbol definitions and actually loaded members.
+          echo "=== DIAG env ==="
+          env | grep -E '^XNU_' | sort || true
+          echo "=== DIAG board archives ==="
+          python3 -c "import sys,tomllib,json; d=tomllib.load(open(sys.argv[1],'rb')); print(json.dumps({'archives':d['kernel'].get('archives'),'include':d.get('include')},indent=1))" "$BT"
+          echo "=== DIAG source-storage archive after build ==="
+          ls -la build/sheng-source-storage/ 2>/dev/null | head -10 || true
+
+      - name: Select the board configuration and assemble the tree
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          # defconfig and tree are separate from `build kernel` so the policies can be placed
+          # into the assembled tree before the storage archive builder reads them.
+          ./unixnu defconfig vermeer_defconfig -D ../UniXNU-vermeer --os "$PROFILE_DIR"
+          ./unixnu tree -D ../UniXNU-vermeer --os "$PROFILE_DIR"
+          echo "=== tree ==="
+          ls -d out/vermeer/*/vermeer/tree
+
+      - name: Place the policies where the storage archive builder reads them
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          # build-arm-driver.py runs from the assembled tree, so its ROOT (and the --tree it
+          # passes on) is TREE, not the UniXNU checkout. tree.py only mkdirs build/, so what is
+          # placed here survives the second assemble inside `build kernel`.
+          TREE=$(ls -d out/vermeer/*/vermeer/tree | head -1)
+          test -n "$TREE" || { echo "no assembled tree"; exit 1; }
+          echo "tree: $TREE"
+          DEST="$TREE/build/verified-root-23G90"
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+          cp -R "$GITHUB_WORKSPACE/policies-ready/OS" "$GITHUB_WORKSPACE/policies-ready/SystemOS" "$DEST/"
+          echo "=== placed ==="
+          find "$DEST" -type f -exec ls -l {} \;
+          echo
+          # Do not leave an empty default directory: if it exists the builder stops looking
+          # and never falls back to scripts/policies/*23G90.
+          for w in OS SystemOS; do
+            for f in manifest.header.bin trusted-key.bin verification.json; do
+              test -f "$DEST/$w/$f" || { echo "MISSING $w/$f"; exit 1; }
+            done
+          done
+          echo "both windows carry the three required files"
+
+      - name: Verify the placed policies against the profile
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          TREE=$(ls -d out/vermeer/*/vermeer/tree | head -1)
+          DEST="$TREE/build/verified-root-23G90"
+          python3 - "$DEST" <<"PY"
+          import json, sys, tomllib
+          from pathlib import Path
+          dest = Path(sys.argv[1])
+          ws = Path.cwd().parent
+          root = tomllib.loads((ws / "profiles/os" / __import__("os").environ["PROFILE_DIR"] / "profile.toml").read_text())["root"]
+          ok = True
+          anchors = set()
+          for name, uk, hk, blocks in (
+                  ("OS", "os_volume_uuid", "os_image_sha256", 2382336),
+                  ("SystemOS", "systemos_volume_uuid", "systemos_image_sha256", 1284608)):
+              d = dest / name
+              r = json.loads((d / "verification.json").read_text())
+              key = (d / "trusted-key.bin").read_bytes()
+              hdr = (d / "manifest.header.bin").read_bytes()
+              anchors.add(key)
+              u = r["volume_uuid"] == root[uk].upper()
+              h = r["image_sha256"] == root[hk]
+              b = r["blocks_verified"] == blocks
+              a = len(key) == 395
+              t = len(hdr) == 544 and hdr[56:88].hex() == root[hk]
+              print(f"  {name}: uuid={u} hash={h} blocks={b} anchor={a} header={t}")
+              ok = ok and u and h and b and a and t
+          shared = len(anchors) == 1
+          print(f"  one owner anchor for both windows: {shared}")
+          ok = ok and shared
+          if not ok:
+              raise SystemExit("the placed policies do not describe the profile images")
+          print("placed policies verified against the profile")
+          PY
+
+      - name: Apply ShengUfs DMA access-width fix to board driver source
+        run: |
+          set -euo pipefail
+          # build-sheng-source-storage.py compiles the board repo's
+          # drivers/ShengUfs/NativeUfs.cpp directly (NOT tree/drivers, NOT feeds).
+          # Patch that exact source tree so archive rebuild picks it up.
+          DEST="$GITHUB_WORKSPACE/UniXNU-vermeer/drivers/ShengUfs"
+          echo "ShengUfs source: $DEST"
+          test -f "$DEST/NativeUfs.cpp" || { echo "NativeUfs.cpp not found"; exit 1; }
+          HEAD=$(git -C "$GITHUB_WORKSPACE/UniXNU-vermeer" rev-parse HEAD)
+          echo "board HEAD: $HEAD"
+          test "$HEAD" = "$GITHUB_SHA" || {
+            echo "board checkout does not match this run's commit"; exit 1;
+          }
+          PATCH="$GITHUB_WORKSPACE/patches/upstream/shengufs-dma-width-fix.patch"
+          test -f "$PATCH" || { echo "patch missing: $PATCH"; exit 1; }
+          git -C "$DEST" apply --check "$PATCH"
+          git -C "$DEST" apply "$PATCH"
+          echo "--- verify volatile writes ---"
+          grep -n "volatile uint32_t \*words\|volatile uint8_t \*zero" "$DEST/RootCommands.h" "$DEST/NativeUfs.cpp"
+          echo "patch sha256: $(sha256sum "$PATCH" | cut -d' ' -f1)"
+
+      - name: Build the kernel
+        env:
+          # prepare-xnu-source.py lists Apple sources through the GitHub API; anonymous
+          # calls from hosted runners hit the shared rate limit.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          cd UniXNU
+          # VERBOSE=YES makes the recursive make print each command it runs, which is what the
+          # capture step needs: xcrun -find only shows a default candidate, not what make used.
+          VERBOSE=YES ./unixnu build kernel -D ../UniXNU-vermeer --os "$PROFILE_DIR" 2>&1 | tee /tmp/kernel.log
+          RC=${PIPESTATUS[0]}
+          echo "unixnu build kernel exit=$RC"
+          if [ "$RC" -ne 0 ]; then
+            echo "--- last 100 lines ---"
+            tail -100 /tmp/kernel.log
+            echo "--- prelink kernel.failed.json missing refs ---"
+            find out -name "kernel.failed.json" 2>/dev/null | while read -r J; do
+              echo "== $J =="
+              python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(d.get('missing',{}),indent=2))" "$J" 2>/dev/null | head -60
+            done
+            echo "--- archive-10 RELEASE reference lto-build.log tail + errors ---"
+            find out -name "lto-build.log" -path "*fileset-reference*" 2>/dev/null | while read -r L; do
+              echo "== $L =="
+              echo "---- last 120 lines ----"
+              tail -120 "$L"
+              echo "---- error/undefined context ----"
+              grep -n -iE "error:|undefined symbol|ld: symbol|not found" "$L" | head -40
+            done
+            exit "$RC"
+          fi
+
+      - name: Capture the failing build and cross-check it against a clean rebuild
+        if: always()
+        shell: bash {0}
+        run: |
+          set +e
+          cd UniXNU
+          # The host tools are built into OBJROOT, not beside their sources. Keep the build's
+          # own files and the clean rebuild in separate directories: an earlier version wrote
+          # both to the same gen-* names, so the failing copy was overwritten by the clean one.
+          CAP="$GITHUB_WORKSPACE/capture"
+          rm -rf "$CAP"; mkdir -p "$CAP/build" "$CAP/repro"
+
+          echo "=== OBJROOT contents ==="
+          OBJ=$(find out -maxdepth 10 -type d -path "*build/xnu/obj/SETUP/config" 2>/dev/null | head -1)
+          echo "objdir: ${OBJ:-<none>}"
+          if [ -n "$OBJ" ]; then
+            ls -l "$OBJ"
+            for f in lexer.yy.c lexer.yy.h parser.c parser.h; do
+              [ -f "$OBJ/$f" ] && cp "$OBJ/$f" "$CAP/build/$f" && \
+                echo "  build/$f  $(wc -c < "$OBJ/$f") bytes  sha256 $(shasum -a 256 "$OBJ/$f" | cut -d" " -f1)"
+            done
+          fi
+          echo
+          echo "=== the generators the build actually used ==="
+          echo "HOST_FLEX  = $(xcrun -sdk macosx -find flex)";  "$(xcrun -sdk macosx -find flex)" --version 2>&1 | head -1
+          echo "HOST_GM4   = $(xcrun -sdk macosx -find gm4)";   "$(xcrun -sdk macosx -find gm4)" --version 2>&1 | head -1
+          echo "HOST_BISON = $(xcrun -sdk macosx -find bison)"; "$(xcrun -sdk macosx -find bison)" --version 2>&1 | head -1
+          echo
+          echo "=== the first real compiler error, from the bootstrap log ==="
+          BLOG=$(find out -name "kernel-bootstrap.log" | head -1)
+          echo "log: ${BLOG:-<none>}"
+          if [ -n "$BLOG" ]; then
+            cp "$BLOG" "$CAP/kernel-bootstrap.log"
+            echo "--- first 40 lines ---"
+            head -40 "$BLOG"
+            echo "--- around the first error ---"
+            FIRST=$(grep -n -m1 "error:" "$BLOG" | cut -d: -f1)
+            [ -n "$FIRST" ] && sed -n "$((FIRST>25?FIRST-25:1)),$((FIRST+10))p" "$BLOG"
+          fi
+          echo
+          # Clean rebuild, kept apart from the build copy.
+          SRC=$(find out -maxdepth 8 -type d -path "*xnu-work/SETUP/config" 2>/dev/null | head -1)
+          echo "sources: ${SRC:-<none>}"
+          if [ -n "$SRC" ]; then
+            W="$CAP/repro"; cp "$SRC"/* "$W"/ 2>/dev/null
+            ( cd "$W"
+              BISONBIN=$(xcrun -sdk macosx -find bison); FLEXBIN=$(xcrun -sdk macosx -find flex); M4BIN=$(xcrun -sdk macosx -find gm4)
+              "$BISONBIN" -y -d -d -o parser.c parser.y > bison.log 2>&1; echo "bison=$?"
+              env M4="$M4BIN" "$FLEXBIN" --header-file=lexer.yy.h -o lexer.yy.c lexer.l > flex.log 2>&1; echo "flex=$?"
+              for f in lexer.yy.c lexer.yy.h parser.c parser.h; do
+                [ -f "$f" ] && echo "  repro/$f  $(wc -c < "$f") bytes  sha256 $(shasum -a 256 "$f" | cut -d" " -f1)"
+              done
+              SDKP=$(xcrun -sdk macosx --show-sdk-path)
+              xcrun clang -isysroot "$SDKP" -mmacosx-version-min=26.0 -g -O0 -I. -Wall \
+                  -DYY_NO_INPUT -c -o lexer.yy.o lexer.yy.c > cc.log 2>&1
+              echo "repro cc=$?"; grep -c "error:" cc.log
+            )
+          fi
+          echo
+          echo "=== prelink traceability inputs ==="
+          for f in $(find out -name "kernel.map.json" 2>/dev/null | head -3); do
+            echo "  $f ($(wc -c < "$f") bytes)"
+            cp "$f" "$CAP/$(basename "$f")" 2>/dev/null
+          done
+          REF=$(find . -name "mach.release.bcm2837.unstripped.noctf" 2>/dev/null | head -1)
+          NAT=$(find out -name "mach.development.bcm2837.unstripped.noctf" 2>/dev/null | head -1)
+          if [ -n "$REF" ]; then
+            echo "  reference sha256 $(shasum -a 256 "$REF" | cut -d" " -f1)  $REF"
+          else echo "  no reference kernel"; fi
+          if [ -n "$NAT" ]; then
+            echo "  native    sha256 $(shasum -a 256 "$NAT" | cut -d" " -f1)  $NAT"
+          else echo "  no native kernel"; fi
+          echo
+          echo "=== prelink diagnostics ==="
+          find out \( -name ".prelink*.json" -o -name "kernel.failed.json" -o -name "prelink*.json" \) 2>/dev/null | while read -r f; do
+            echo "  $f ($(wc -c < "$f") bytes)"
+            cp "$f" "$CAP/$(basename "$f")" 2>/dev/null
+          done
+          ls -l "$CAP"
+          echo
+          echo "=== first non-#line difference between the two lexer.yy.c ==="
+          if [ -f "$CAP/build/lexer.yy.c" ] && [ -f "$CAP/repro/lexer.yy.c" ]; then
+            diff <(grep -v "^#line" "$CAP/build/lexer.yy.c") \
+                 <(grep -v "^#line" "$CAP/repro/lexer.yy.c") | head -40
+            echo "--- generator markers ---"
+            head -3 "$CAP/build/lexer.yy.c"; echo "..."; head -3 "$CAP/repro/lexer.yy.c"
+            echo "--- line 1308 in each ---"
+            echo "build: $(sed -n 1308p "$CAP/build/lexer.yy.c")"
+            echo "repro: $(sed -n 1308p "$CAP/repro/lexer.yy.c")"
+          fi
+          echo "=== native / reference symbol evidence (text only) ==="
+          NATF=$(find out -name "mach.development.bcm2837.unstripped.noctf" 2>/dev/null | head -1)
+          REFF=$(find . -name "mach.release.bcm2837.unstripped.noctf" 2>/dev/null | head -1)
+          for pair in "native:$NATF" "reference:$REFF"; do
+            role="${pair%%:*}"
+            path="${pair#*:}"
+            if [ -z "$path" ]; then echo "  $role: not found"; continue; fi
+            echo "  $role bytes  $(wc -c < "$path")"
+            echo "  $role sha256 $(shasum -a 256 "$path" | cut -d" " -f1)"
+            xcrun nm -gU "$path" > "$CAP/$role-nm.txt" 2>/dev/null
+            echo "  $role globals: $(wc -l < "$CAP/$role-nm.txt")"
+            echo "  $role _kprintf occurrence: $(grep -cE " _kprintf$" "$CAP/$role-nm.txt")"
+            grep -E " _kprintf$| _vprintf$| _printf$| _os_log_with_args$| _pe_kputc$" "$CAP/$role-nm.txt" | head -20
+            echo
+          done
+          exit 0
+
+      - name: Record the two kernel digests and the kprintf symbols
+        if: always()
+        shell: bash {0}
+        run: |
+          set +e
+          cd UniXNU
+
+          echo "--- native ---"
+          NATF=$(find out -name "mach.development.bcm2837.unstripped.noctf" | head -1)
+          echo "  path: ${NATF:-<none>}"
+          if [ -n "$NATF" ]; then
+            echo "  bytes:  $(wc -c < "$NATF")"
+            echo "  sha256: $(shasum -a 256 "$NATF" | cut -d" " -f1)"
+            echo "  kprintf:" ; xcrun nm -gU "$NATF" | grep " _kprintf$"
+          fi
+
+          echo "--- reference ---"
+          REFF=$(find . -name "mach.release.bcm2837.unstripped.noctf" | head -1)
+          echo "  path: ${REFF:-<none>}"
+          if [ -n "$REFF" ]; then
+            echo "  bytes:  $(wc -c < "$REFF")"
+            echo "  sha256: $(shasum -a 256 "$REFF" | cut -d" " -f1)"
+            echo "  kprintf:" ; xcrun nm -gU "$REFF" | grep " _kprintf$"
+          fi
+
+          echo "--- map reference_sha256 ---"
+          MAP=$(find out -name "kernel.map.json" | head -1)
+          echo "  map: ${MAP:-<none>}"
+          [ -n "$MAP" ] && grep -o '"reference_sha256": "[^"]*"' "$MAP" | head -1
+          [ -n "$MAP" ] && grep -o '"native_sha256": "[^"]*"' "$MAP" | head -1
+          echo
+          echo
+          echo
+          echo "--- which disassembler is available ---"
+          for c in llvm-objdump otool; do printf "  %-14s " "$c"; command -v "$c" || echo "(missing)"; done
+          echo "  xcrun llvm-objdump: $(xcrun -f llvm-objdump 2>/dev/null || echo missing)"
+          echo
+          echo "--- native file type ---"
+          [ -n "$NATF" ] && file -b "$NATF"
+          [ -n "$NATF" ] && xcrun otool -hv "$NATF" 2>&1 | head -3
+          echo
+          echo "--- _vm_kernel_addrhide via python symtab ---"
+          [ -n "$NATF" ] && python3 "$GITHUB_WORKSPACE/scripts/disasm-symbol.py" "$NATF" _vm_kernel_addrhide
+          echo
+          echo "--- reference ---"
+          [ -n "$REFF" ] && python3 "$GITHUB_WORKSPACE/scripts/disasm-symbol.py" "$REFF" _vm_kernel_addrhide
+          exit 0
+
+      - name: Report the kernel artefacts
+        if: always()
+        run: |
+          set +e
+          echo "=== kernel.macho ==="
+          find UniXNU/out out -name "kernel.macho" -exec ls -l {} \; 2>/dev/null
+          echo "=== prelink map / report ==="
+          find UniXNU/out out -name "kernel.map.json" -o -name "*.json" -path "*prelink*" 2>/dev/null | head -10
+          echo "=== logs ==="
+          find UniXNU/out out -name "*.log" 2>/dev/null | head -20
+
+      - name: Pack the payload and boot image
+        if: contains(inputs.steps, 'payload')
+        run: |
+          set +e
+          cd UniXNU
+          ./unixnu build payload -D ../UniXNU-vermeer --os "$PROFILE_DIR" 2>&1 | tee /tmp/payload.log
+          RC=${PIPESTATUS[0]}
+          echo "unixnu build payload exit=$RC"
+          [ "$RC" -ne 0 ] && { tail -100 /tmp/payload.log; exit "$RC"; }
+          ./unixnu bootimg -D ../UniXNU-vermeer --os "$PROFILE_DIR" 2>&1 | tee /tmp/bootimg.log
+          RC=${PIPESTATUS[0]}
+          echo "unixnu bootimg exit=$RC"
+          [ "$RC" -ne 0 ] && { tail -100 /tmp/bootimg.log; exit "$RC"; }
+          ls -l out/*/boot/ 2>/dev/null
+
+      - name: Upload the kernel log and any boot image
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k70-ios26-m2-kernel
+          path: |
+            /tmp/kernel.log
+            /tmp/payload.log
+            /tmp/bootimg.log
+            capture/**
+            out/**/kernel.macho
+            out/**/boot/*.img
+            out/**/logs/*.log
+            out/**/.prelink*.json
+            out/**/kernel.failed.json
+            out/**/kernel*.json
+            UniXNU/out/**/kernel.macho
+            UniXNU/out/**/boot/*.img
+            UniXNU/out/**/logs/*.log
+            UniXNU/out/**/.prelink*.json
+            UniXNU/out/**/kernel.failed.json
+            UniXNU/out/**/kernel*.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Summary
+        if: always()
+        shell: bash {0}
+        run: |
+          set +e
+          {
+            echo "## M2 kernel build"
+            echo
+            echo "| item | value |"
+            echo "| --- | --- |"
+            echo "| profile | $PROFILE_DIR |"
+            echo "| UniXNU pin | $UNIXNU_PIN |"
+            echo "| board | this repository at $GITHUB_SHA |"
+            echo "| Xcode | $(xcodebuild -version 2>/dev/null | sed -n 1p) |"
+            echo "| iPhoneOS SDK | $(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null) |"
+          } >> "$GITHUB_STEP_SUMMARY"

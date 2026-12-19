@@ -1,0 +1,1300 @@
+--- /dev/null
++++ b/pexpert/arm/k70_formal_diag.c
+@@ -0,0 +1,977 @@
++#include <kern/boot_progress.h>
++// SPDX-License-Identifier: MIT
++/*
++ * Minimal boot progress observer for the ishtar bring-up.
++ *
++ * kits/sheng/BootProgress.c is a full monitor: it reads the counters of the UFS, Virtio block,
++ * ADSP, touch, GPU and cpufreq components directly, and only three of those reads are weak.
++ * Linking it therefore needs every one of those components built; on a reduced config the link
++ * stops on 118 undefined symbols, which is why CONFIG_XNU_BOOT_PROGRESS has always been off.
++ *
++ * This file implements the same thirteen entry points that zzz-boot-progress.patch calls, with
++ * no dependency outside the kernel image. It draws into the frame buffer video_console already
++ * mapped and keeps the history in static storage, so it links into any config.
++ *
++ * Design rules, in order of importance:
++ *   1. Never fault. Every pointer that comes from the kernel is probe-translated with AT S1E1R
++ *      before it is read, and every frame buffer store is bounded by the geometry the console
++ *      reported. A diagnostic that faults turns a hang into a hang with no output.
++ *   2. Never write more pixels than needed. One completed log line repaints one row band; the
++ *      panel repaints only when its text or colour actually changes.
++ *   3. Never swallow the console unless there is a screen to put it on: boot_progress_active()
++ *      stays false until a frame buffer has been validated, so a machine where the bind fails
++ *      boots exactly as it does today.
++ */
++#include <stdint.h>
++#include <stddef.h>
++
++#include "FramebufferGuard.h"
++#include "Font.h"                       /* GLYPH_FONT: 96 glyphs, 5x12, packed in a uint64_t */
++
++/* Text buffer width. The visible column count comes from the panel geometry and is clamped to
++ * this; 60 columns is what a 1440x3200 panel gives at scale 4. */
++#define BP_MAX_COLS     79
++#define BP_MAX_ROWS     64
++/* Twenty rows were not enough: a burst of console output evicted the pre-bind stages, which are
++ * the ones that cannot be recovered any other way. Forty rows cost nothing extra per line - a
++ * completed line still repaints one row band - and they fit a 1440x3200 panel at scale 4 (49 of
++ * the 57 available rows). */
++#define BP_LOG_LINES    40
++#define BP_PANEL_LINES   6
++
++/* Colours, 0x00RRGGBB. */
++#define BP_BLACK   0xFF000000u
++#define BP_WHITE   0xFFFFFFFFu
++#define BP_GREY    0xFFC8C8C8u
++#define BP_AMBER   0xFFFFC000u
++#define BP_GREEN   0xFF40FF80u
++#define BP_RED     0xFFFF5050u
++#define BP_BLUE    0xFF60B0FFu
++#define BP_INK     0xFF101010u
++
++/* AT S1E1R with PAR_EL1.F clear means the current translation regime maps the address. It is a
++ * hardware query only: no table edit, no mapping, no exception. Used here for the same reason
++ * the panic screen uses it - the frame buffer's physical address is a kernel virtual address
++ * only while the bootstrap identity map sits in TTBR0, and heap strings are not always mapped. */
++static int
++bp_translated(uintptr_t address)
++{
++#if defined(__aarch64__)
++	uint64_t par;
++
++	uint64_t mask, saved;
++    __asm__ volatile ("mrs %0, daif\n\t msr daifset, #15\n\t mrs %1, par_el1\n\t "
++        "at s1e1r, %3\n\t isb\n\t mrs %2, par_el1\n\t msr par_el1, %1\n\t msr daif, %0"
++        : "=&r"(mask), "=&r"(saved), "=&r"(par) : "r"(address) : "memory");
++	return (par & 1u) == 0;
++#else
++	(void) address;
++	return 1;
++#endif
++}
++
++/* Kernel virtual addresses only, and only when the page is actually present. */
++static int
++bp_readable(const void *pointer)
++{
++	uintptr_t address = (uintptr_t) pointer;
++
++	if (address < 0xffff000000000000ull) {
++		return 0;
++	}
++	return bp_translated(address);
++}
++
++static int bp_write_probe(uint64_t va, uint64_t *pa, void *context)
++{
++    (void)context;
++#if defined(__aarch64__)
++    uint64_t par, mask, saved;
++    __asm__ volatile ("mrs %0, daif\n\t msr daifset, #15\n\t mrs %1, par_el1\n\t "
++        "at s1e1w, %3\n\t isb\n\t mrs %2, par_el1\n\t msr par_el1, %1\n\t msr daif, %0"
++        : "=&r"(mask), "=&r"(saved), "=&r"(par) : "r"(va) : "memory");
++    *pa = (par & UINT64_C(0x000ffffffffff000)) | (va & 4095);
++    return !(par & 1);
++#else
++    *pa = va;
++    return 0; /* Host execution cannot attest ARM translations. */
++#endif
++}
++
++volatile uint32_t k70_formal_milestones;
++static const uint64_t bp_font[] = GLYPH_FONT;
++
++static struct {
++	volatile uint32_t *fb;
++	unsigned width;                 /* pixels */
++	unsigned height;                /* pixels */
++	unsigned stride;                /* bytes per scan line */
++	unsigned scale;
++	unsigned cols;
++	unsigned rows;
++	unsigned bound;                 /* frame buffer validated, rendering allowed */
++	unsigned painted;               /* at least one full flush has happened */
++	char     model[BP_MAX_ROWS][BP_MAX_COLS + 1];
++	uint32_t model_fg[BP_MAX_ROWS];
++	uint32_t model_bg[BP_MAX_ROWS];
++	char     shown[BP_MAX_ROWS][BP_MAX_COLS + 1];
++	uint32_t shown_fg[BP_MAX_ROWS];
++	uint32_t shown_bg[BP_MAX_ROWS];
++} g_screen;
++static unsigned bp_waiting_console_bind;
++
++static struct {
++	unsigned initialized;
++	unsigned start_seen;
++	unsigned stages;
++	unsigned long long irqs;
++	unsigned long long faults;
++	unsigned long long breakpoints;
++	char     log[BP_LOG_LINES][BP_MAX_COLS + 1];
++	unsigned log_number[BP_LOG_LINES];
++	unsigned log_row;               /* slot the next character goes into */
++	unsigned log_count;             /* lines completed, also the number of the current line */
++	unsigned line_dirty;            /* the current slot holds at least one character */
++	char     last[BP_MAX_COLS + 1];
++	char     process[BP_MAX_COLS + 1];
++	char     brk[BP_MAX_COLS + 1];
++	char     abort_line[BP_MAX_COLS + 1];
++	char     exit_line[BP_MAX_COLS + 1];
++	char     critical[BP_MAX_COLS + 1];
++} g_state;
++
++/* ---------------------------------------------------------------- bounded string and number I/O */
++
++static void
++bp_copy(char *destination, const char *source)
++{
++	unsigned index = 0;
++
++	if (source != NULL) {
++		while (index < BP_MAX_COLS && bp_translated((uintptr_t)(source + index)) && source[index] != 0) {
++			destination[index] = source[index];
++			index++;
++		}
++	}
++	while (index <= BP_MAX_COLS) {
++		destination[index++] = 0;
++	}
++}
++
++/* Copy at most limit bytes of a string the kernel handed us, after proving the first page is
++ * mapped. Process names live in the proc structure, not in the linked image. */
++static void
++bp_copy_probed(char *destination, const char *source, unsigned limit)
++{
++	unsigned index = 0;
++
++	if (limit > BP_MAX_COLS) {
++		limit = BP_MAX_COLS;
++	}
++	if (source == NULL || !bp_readable(source)) {
++		while (index <= BP_MAX_COLS) {
++			destination[index++] = 0;
++		}
++		return;
++	}
++	while (index < limit && bp_readable(source + index) && source[index] != 0) {
++		destination[index] = source[index];
++		index++;
++	}
++	while (index <= BP_MAX_COLS) {
++		destination[index++] = 0;
++	}
++}
++
++struct bp_out {
++	char *text;
++	unsigned used;
++};
++
++static void
++bp_out_puts(struct bp_out *out, const char *text)
++{
++	while (text != NULL && out->used < BP_MAX_COLS && bp_translated((uintptr_t)text) && *text != 0) {
++		out->text[out->used++] = *text++;
++	}
++	out->text[out->used] = 0;
++}
++
++static void
++bp_out_dec(struct bp_out *out, uint64_t value)
++{
++	char digits[24];
++	unsigned count = 0;
++
++	do {
++		digits[count++] = (char) ('0' + (value % 10u));
++		value /= 10u;
++	} while (value != 0 && count < sizeof(digits));
++	while (count != 0) {
++		if (out->used < BP_MAX_COLS) {
++			out->text[out->used++] = digits[--count];
++		} else {
++			count--;
++		}
++	}
++	out->text[out->used] = 0;
++}
++
++static void
++bp_out_hex(struct bp_out *out, uint64_t value, unsigned digits)
++{
++	static const char hex[] = "0123456789abcdef";
++	unsigned index;
++
++	for (index = 0; index < digits; index++) {
++		if (out->used < BP_MAX_COLS) {
++			out->text[out->used++] = hex[(value >> ((digits - 1u - index) * 4u)) & 0xfu];
++		}
++	}
++	out->text[out->used] = 0;
++}
++
++static void
++bp_out_begin(struct bp_out *out, char *buffer)
++{
++	out->text = buffer;
++	out->used = 0;
++	buffer[0] = 0;
++}
++
++/* ---------------------------------------------------------------------------- frame buffer paint */
++
++static void
++bp_pixel(unsigned x, unsigned y, uint32_t colour)
++{
++	g_screen.fb[(y * (g_screen.stride >> 2)) + x] = colour;
++}
++
++/* One character cell. The font packs twelve scan lines into a uint64_t: rows 0..5 in the high
++ * word, rows 6..11 in the low word, five bits each, most significant bit leftmost. The cell is
++ * 6x14 cells-of-8 so there is a blank column and two blank scan lines of letter spacing. */
++static void
++bp_cell(unsigned row, unsigned column, char character, uint32_t fg, uint32_t bg)
++{
++	const unsigned scale = g_screen.scale;
++	unsigned x0 = column * 6u * scale;
++	unsigned y0 = row * 14u * scale;
++	uint64_t glyph;
++	unsigned y, dx, sy, sx;
++
++	if (x0 + 6u * scale > g_screen.width || y0 + 14u * scale > g_screen.height) {
++		return;
++	}
++	if (character < 32 || character > 126) {
++		character = '?';
++	}
++	glyph = bp_font[(unsigned) character - 32u];
++	for (y = 0; y < 14; y++) {
++		unsigned bits = 0;
++
++		if (y < 6) {
++			bits = (unsigned) ((glyph >> (32u + y * 5u)) & 0x1fu);
++		} else if (y < 12) {
++			bits = (unsigned) ((glyph >> ((y - 6u) * 5u)) & 0x1fu);
++		}
++		for (dx = 0; dx < 6; dx++) {
++			uint32_t colour = (dx < 5 && ((bits >> dx) & 1u) != 0) ? fg : bg;
++
++			for (sy = 0; sy < scale; sy++) {
++				for (sx = 0; sx < scale; sx++) {
++					bp_pixel(x0 + dx * scale + sx, y0 + y * scale + sy, colour);
++				}
++			}
++		}
++	}
++}
++
++static void
++bp_model_row(unsigned row, const char *text, uint32_t fg, uint32_t bg)
++{
++	if (row >= g_screen.rows || row >= BP_MAX_ROWS) {
++		return;
++	}
++	bp_copy(g_screen.model[row], text);
++	g_screen.model_fg[row] = fg;
++	g_screen.model_bg[row] = bg;
++}
++
++/* Push the model to the panel, touching only the cells whose character or colour changed. */
++static void
++bp_flush(void)
++{
++	unsigned row, column;
++
++	if (bp_waiting_console_bind || !g_screen.bound) {
++		return;
++	}
++	for (row = 0; row < g_screen.rows && row < BP_MAX_ROWS; row++) {
++		char *shown = g_screen.shown[row];
++		const char *wanted = g_screen.model[row];
++		int recolour = !g_screen.painted ||
++		    g_screen.shown_fg[row] != g_screen.model_fg[row] ||
++		    g_screen.shown_bg[row] != g_screen.model_bg[row];
++
++		for (column = 0; column < g_screen.cols; column++) {
++			char want = wanted[column];
++
++			if (!recolour && shown[column] == want) {
++				continue;
++			}
++			bp_cell(row, column, want != 0 ? want : ' ',
++			    g_screen.model_fg[row], g_screen.model_bg[row]);
++			shown[column] = want;
++		}
++		shown[g_screen.cols] = 0;
++		g_screen.shown_fg[row] = g_screen.model_fg[row];
++		g_screen.shown_bg[row] = g_screen.model_bg[row];
++	}
++#if defined(__aarch64__)
++	__asm__ volatile ("dsb sy" ::: "memory");
++#endif
++	g_screen.painted = 1;
++}
++
++/* Compose every row from the current state and push it. Called on each event, so the row text
++ * has to be rebuilt cheaply: no allocation, fixed buffers, no formatting library. */
++static void
++bp_build(void)
++{
++	char line[BP_MAX_COLS + 1];
++	struct bp_out out;
++	unsigned index, panel;
++
++	bp_model_row(0, " K70 FORMAL XNU  diagnostic-3 ", BP_INK, BP_WHITE);
++
++	bp_out_begin(&out, line);
++	bp_out_puts(&out, "STG=");
++	bp_out_dec(&out, g_state.stages);
++	bp_out_puts(&out, " VM=");
++	bp_out_dec(&out, k70_formal_milestones);
++	bp_out_puts(&out, " IRQ=");
++	bp_out_dec(&out, __atomic_load_n(&g_state.irqs, __ATOMIC_RELAXED));
++	bp_out_puts(&out, " FAULT=");
++	bp_out_dec(&out, g_state.faults);
++	bp_out_puts(&out, " BRK=");
++	bp_out_dec(&out, g_state.breakpoints);
++	bp_out_puts(&out, g_state.start_seen ? " CLOCK_CREATED" : " EARLY");
++	bp_model_row(1, line, BP_AMBER, BP_BLACK);
++
++	/* Before the ring wraps, the used slots sit at the bottom of the index space, so the display
++	 * starts at slot zero and leaves the unused slots blank at the end. Once it wraps, the oldest
++	 * surviving line is the one the write cursor is about to overwrite. */
++	{
++		unsigned count = g_state.log_count + 1u;
++		unsigned visible = count < BP_LOG_LINES ? count : BP_LOG_LINES;
++		unsigned first = count < BP_LOG_LINES ? 0u : count % BP_LOG_LINES;
++
++		for (index = 0; index < BP_LOG_LINES; index++) {
++			unsigned slot = (first + index) % BP_LOG_LINES;
++
++			bp_out_begin(&out, line);
++			if (index < visible && g_state.log[slot][0] != 0) {
++				/* The open line has a number but no text yet; printing the number alone
++				 * would look like a line whose contents were lost. */
++				bp_out_dec(&out, g_state.log_number[slot]);
++				bp_out_puts(&out, " ");
++				bp_out_puts(&out, g_state.log[slot]);
++			}
++			bp_model_row(2u + index, line,
++			    slot == g_state.log_row ? BP_WHITE : BP_GREY, BP_BLACK);
++		}
++	}
++
++	panel = 2u + BP_LOG_LINES + 1u;
++	bp_model_row(panel + 0, g_state.last, BP_GREEN, BP_BLACK);
++	bp_model_row(panel + 1, g_state.process, BP_BLUE, BP_BLACK);
++	bp_model_row(panel + 2, g_state.brk, BP_RED, BP_BLACK);
++	bp_model_row(panel + 3, g_state.abort_line, BP_RED, BP_BLACK);
++	bp_model_row(panel + 4, g_state.exit_line, BP_BLUE, BP_BLACK);
++	bp_model_row(panel + 5, g_state.critical, BP_RED, BP_BLACK);
++}
++
++static void
++bp_refresh(void)
++{
++	if (bp_waiting_console_bind || !g_screen.bound) {
++		return;
++	}
++	if (!k70_framebuffer_valid((uintptr_t)g_screen.fb, 0xb8000000,
++	    g_screen.width, g_screen.height, g_screen.stride, 32, bp_write_probe, 0)) {
++		g_screen.bound = 0;
++		return;
++	}
++	bp_build();
++	bp_flush();
++}
++
++/* ------------------------------------------------------------------------------- log line model */
++
++static void
++bp_newline(void)
++{
++	/* Closing an empty line would only burn a slot and leave a gap in the log, so a caller that
++	 * ends a message and a console writer that follows it can both ask for a new line without
++	 * the two requests stacking up. */
++	if (!g_state.line_dirty) {
++		return;
++	}
++	g_state.log_count++;
++	g_state.log_row = g_state.log_count % BP_LOG_LINES;
++	g_state.log_number[g_state.log_row] = g_state.log_count;
++	g_state.log[g_state.log_row][0] = 0;
++	g_state.line_dirty = 0;
++}
++
++static void
++bp_character(char character)
++{
++	char *slot = g_state.log[g_state.log_row];
++	unsigned length = 0;
++
++	while (length < BP_MAX_COLS && slot[length] != 0) {
++		length++;
++	}
++	if (length >= BP_MAX_COLS) {
++		bp_newline();
++		slot = g_state.log[g_state.log_row];
++		length = 0;
++	}
++	slot[length] = character;
++	slot[length + 1u] = 0;
++	g_state.line_dirty = 1;
++}
++
++/* ------------------------------------------------------------------------------- event handlers */
++
++int
++boot_progress_active(void)
++{
++	/* Keep console capture while waiting for the native initialize_screen bind:
++	 * returning false here would make PE_init_kprintf fall back to serial. */
++	return g_state.initialized && (g_screen.bound || bp_waiting_console_bind);
++}
++
++static void
++bp_impl_init(void)
++{
++	unsigned index;
++
++	if (g_state.initialized) {
++		return;
++	}
++	g_state.initialized = 1;
++	g_state.log_row = 0;
++	g_state.log_count = 0;
++	for (index = 0; index < BP_LOG_LINES; index++) {
++		g_state.log[index][0] = 0;
++		g_state.log_number[index] = 0;
++	}
++	g_state.last[0] = 0;
++	g_state.process[0] = 0;
++	g_state.brk[0] = 0;
++	g_state.abort_line[0] = 0;
++	g_state.exit_line[0] = 0;
++	g_state.critical[0] = 0;
++	g_state.line_dirty = 0;
++}
++
++static void
++bp_impl_bind(uintptr_t base, unsigned width, unsigned height, unsigned rowbytes, unsigned depth)
++{
++	g_screen.bound = 0;
++	uintptr_t framebuffer = base;
++	unsigned scale;
++
++	/* The geometry comes from vinfo, which the console filled from boot_args. Reject anything
++	 * that cannot be a 32bpp scan-out buffer before the first store, so a board that reports
++	 * nonsense leaves the screen alone instead of faulting on it. */
++	if (depth != 32 || base == 0 || (base & 3u) != 0) {
++		return;
++	}
++	if (width < 320 || width > 8192 || height < 240 || height > 8192) {
++		return;
++	}
++	if (rowbytes < width * 4u || rowbytes > width * 4u + 16384u) {
++		return;
++	}
++	if (!k70_framebuffer_valid(framebuffer, 0xb8000000, width, height,
++	    rowbytes, depth, bp_write_probe, 0)) { return; }
++	/* Pick the largest legible cell that still leaves room for the whole layout: title, counter
++	 * row, the log and the panel. A panel too short for that gets no observer at all rather than
++	 * a truncated one, and the console keeps working because the bind simply does not happen. */
++	for (scale = 8; scale > 0; scale--) {
++		if (width / (6u * scale) >= 56 &&
++		    height / (14u * scale) >= 3u + BP_LOG_LINES + BP_PANEL_LINES) {
++			break;
++		}
++	}
++	if (scale == 0) {
++		return;
++	}
++	g_screen.fb = (volatile uint32_t *) framebuffer;
++	g_screen.width = width;
++	g_screen.height = height;
++	g_screen.stride = rowbytes;
++	g_screen.scale = scale;
++	g_screen.cols = width / (6u * scale);
++	g_screen.rows = height / (14u * scale);
++	if (g_screen.cols > BP_MAX_COLS) {
++		g_screen.cols = BP_MAX_COLS;
++	}
++	if (g_screen.rows > BP_MAX_ROWS) {
++		g_screen.rows = BP_MAX_ROWS;
++	}
++	if (g_screen.rows < 3u + BP_LOG_LINES + BP_PANEL_LINES) {
++		return;
++	}
++	g_screen.painted = 0;
++	g_screen.bound = 1;
++	bp_waiting_console_bind = 0;   /* native initialize_screen bound the FB: resume */
++	bp_refresh();
++}
++
++static void
++bp_impl_start(void)
++{
++	g_state.start_seen = 1;
++	bp_copy(g_state.last, "LAST: clock service created; thread not yet verified");
++	bp_refresh();
++}
++
++static void
++bp_impl_stage(const char *text)
++{
++	char line[BP_MAX_COLS + 1];
++	struct bp_out out;
++
++	g_state.stages++;
++	if (text == NULL) {
++		return;
++	}
++	/* Every stage lands in the panel and in the log, so the screen shows the last milestone
++	 * reached even when the log has wrapped past it. */
++	bp_out_begin(&out, line);
++	bp_out_puts(&out, "LAST: ");
++	bp_out_puts(&out, text);
++	bp_copy(g_state.last, line);
++
++	bp_out_begin(&out, line);
++	bp_out_puts(&out, text);
++	{
++		unsigned length = out.used;
++
++		/* Close whatever console text was still open, write the milestone on a line of its
++		 * own, then close that too: the console output that follows must not run into it. */
++		bp_newline();
++		for (unsigned index = 0; index < length && index < BP_MAX_COLS; index++) {
++			bp_character(line[index]);
++		}
++		bp_newline();
++	}
++	bp_refresh();
++}
++
++static void
++bp_impl_putc(char character)
++{
++	if (!g_state.initialized) {
++		return;
++	}
++	if (character == '\r') {
++		return;
++	}
++	if (character == '\n') {
++		bp_newline();
++		bp_refresh();
++		return;
++	}
++	if (character == '\t') {
++		character = ' ';
++	}
++	if (character < 32 || character > 126) {
++		return;
++	}
++	bp_character(character);
++}
++
++void
++boot_progress_irq(uint64_t pc, uint64_t cpsr, uint64_t sp)
++{
++	(void) pc;
++	(void) cpsr;
++	(void) sp;
++	__atomic_add_fetch(&g_state.irqs, 1, __ATOMIC_RELAXED);
++	/* IRQ path only records; rendering is deferred. */
++}
++
++static void
++bp_impl_poll(void)
++{
++	bp_refresh();
++}
++
++/* Read the user pc out of the exception frame. The frame is arm_saved_state_t: an eight byte
++ * {flavor, count} header followed by arm_saved_state64_t, whose pc sits after x[29], fp, lr and
++ * sp. Both header fields are checked, so a frame of another flavour is reported as unknown
++ * instead of being misread. */
++static uint64_t
++bp_frame_pc(void *state)
++{
++	const volatile uint32_t *header;
++	unsigned count;
++
++	if (state == NULL || !bp_readable(state) || !bp_readable((const char *)state + 7)) {
++		return 0;
++	}
++	header = (const volatile uint32_t *) state;
++	if (header[0] != 6u) {                                  /* ARM_THREAD_STATE64 */
++		return 0;
++	}
++	count = header[1];
++	if (count != 72u && count != 74u) {                      /* with and without the PAC hash */
++		return 0;
++	}
++	if (!bp_readable((const char *)state + 271)) { return 0; }
++	return *(const volatile uint64_t *) ((const volatile char *) state + 8u + 256u);
++}
++
++static void
++bp_impl_user_breakpoint(void *state, unsigned esr)
++{
++	char line[BP_MAX_COLS + 1];
++	struct bp_out out;
++	uint64_t pc = bp_frame_pc(state);
++
++	g_state.breakpoints++;
++	bp_out_begin(&out, line);
++	bp_out_puts(&out, "BRK : n=");
++	bp_out_dec(&out, g_state.breakpoints);
++	bp_out_puts(&out, " pc=");
++	bp_out_hex(&out, pc, 16);
++	bp_out_puts(&out, " esr=");
++	bp_out_hex(&out, esr, 8);
++	bp_copy(g_state.brk, line);
++	bp_refresh();
++}
++
++static void
++bp_impl_user_abort(void *state, unsigned esr, uint64_t fault_addr)
++{
++	char line[BP_MAX_COLS + 1];
++	struct bp_out out;
++
++	g_state.faults++;
++	bp_out_begin(&out, line);
++	bp_out_puts(&out, "ABRT: pc=");
++	bp_out_hex(&out, bp_frame_pc(state), 16);
++	bp_out_puts(&out, " far=");
++	bp_out_hex(&out, fault_addr, 10);
++	bp_out_puts(&out, " esr=");
++	bp_out_hex(&out, esr, 8);
++	bp_copy(g_state.abort_line, line);
++	bp_refresh();
++}
++
++static void
++bp_impl_process_stage(int pid, const char *name, const char *stage)
++{
++	char line[BP_MAX_COLS + 1];
++	struct bp_out out;
++
++	bp_out_begin(&out, line);
++	bp_out_puts(&out, "PROC: ");
++	bp_out_dec(&out, (uint64_t) (unsigned) pid);
++	bp_out_puts(&out, " ");
++	bp_copy_probed(g_state.process, name, 20);
++	bp_out_puts(&out, g_state.process);
++	bp_out_puts(&out, " ");
++	if (stage != NULL && bp_readable(stage)) {
++		bp_out_puts(&out, stage);
++	}
++	bp_copy(g_state.process, line);
++	bp_refresh();
++}
++
++static void
++bp_impl_critical_exit(int pid, char *prefix, unsigned long length)
++{
++	char line[BP_MAX_COLS + 1];
++	struct bp_out out;
++	unsigned limit = (unsigned) length;
++	unsigned index;
++
++	if (limit > BP_MAX_COLS) {
++		limit = BP_MAX_COLS;
++	}
++	bp_out_begin(&out, line);
++	bp_out_puts(&out, "CRIT: ");
++	bp_out_dec(&out, (uint64_t) (unsigned) pid);
++	bp_out_puts(&out, " ");
++	if (prefix != NULL && bp_readable(prefix)) {
++		for (index = 0; index < limit && bp_readable(prefix + index) && prefix[index] != 0; index++) {
++			char character = prefix[index];
++
++			if (character < 32 || character > 126) {
++				continue;
++			}
++			if (out.used < BP_MAX_COLS) {
++				out.text[out.used++] = character;
++				out.text[out.used] = 0;
++			}
++		}
++	}
++	bp_copy(g_state.critical, line);
++	bp_refresh();
++}
++
++static void
++bp_impl_exit(int pid, const char *name, int rv, unsigned namespace_id, uint64_t code)
++{
++	char line[BP_MAX_COLS + 1];
++	struct bp_out out;
++
++	bp_out_begin(&out, line);
++	bp_out_puts(&out, "EXIT: ");
++	bp_out_dec(&out, (uint64_t) (unsigned) pid);
++	bp_out_puts(&out, " ");
++	bp_copy_probed(g_state.exit_line, name, 20);
++	bp_out_puts(&out, g_state.exit_line);
++	bp_out_puts(&out, " rv=");
++	bp_out_dec(&out, (uint64_t) (unsigned) rv);
++	bp_out_puts(&out, " ns=");
++	bp_out_dec(&out, namespace_id);
++	bp_out_puts(&out, " code=");
++	bp_out_dec(&out, code);
++	bp_copy(g_state.exit_line, line);
++	bp_refresh();
++}
++
++
++static unsigned char k70_observer_busy;
++void boot_progress_init(void) {
++    if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
++    bp_impl_init();
++    __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
++}
++void boot_progress_start(void) {
++    if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
++    bp_impl_start();
++    __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
++}
++void boot_progress_poll(void) {
++    if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
++    bp_impl_poll();
++    __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
++}
++void boot_progress_bind(uintptr_t base, unsigned width, unsigned height, unsigned stride, unsigned depth) {
++    if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
++    bp_impl_bind(base,width,height,stride,depth);
++    __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
++}
++void boot_progress_putc(char c) {
++    if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
++    bp_impl_putc(c);
++    __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
++}
++void boot_progress_stage(const char *s) {
++    if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
++    bp_impl_stage(s);
++    __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
++}
++void boot_progress_user_breakpoint(void *state, unsigned esr) {
++    if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
++    bp_impl_user_breakpoint(state,esr);
++    __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
++}
++void boot_progress_user_abort(void *state, unsigned esr, uint64_t far) {
++    if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
++    bp_impl_user_abort(state,esr,far);
++    __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
++}
++void boot_progress_process_stage(int pid, const char *name, const char *stage) {
++    if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
++    bp_impl_process_stage(pid,name,stage);
++    __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
++}
++void boot_progress_critical_exit(int pid, char *prefix, unsigned long length) {
++    if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
++    bp_impl_critical_exit(pid,prefix,length);
++    __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
++}
++void boot_progress_exit(int pid, const char *name, int rv, unsigned ns, uint64_t code) {
++    if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
++    bp_impl_exit(pid,name,rv,ns,code);
++    __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
++}
++
++void k70_formal_defer_render(unsigned defer);
++void k70_formal_defer_render(unsigned defer)
++{
++	bp_waiting_console_bind = defer ? 1 : 0;
++}
++
++/* K70 PID1 observation: append one bounded line to the scrolling log without
++ * touching LAST. Single busy critical section; no per-character public calls. */
++void k70_obs_append(const char *line)
++{
++	if (!g_state.initialized) return;
++	if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) {
++		extern void k70_log_drop(void); k70_log_drop(); return;
++	}
++	if (line != NULL) {
++		bp_newline();
++		for (unsigned i = 0; line[i] != 0 && i < BP_MAX_COLS; i++) {
++			bp_character(line[i]);
++		}
++		bp_newline();
++		bp_refresh();
++	}
++	__atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
++}
++
++/* ===== K70 CI1 adapter (passive-after-vm) ===== */
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * K70 CI1 adapter: bootstrap framebuffer map + early exception trap + passive
++ * stage markers. Worker/thread observer is intentionally NOT included in CI1
++ * (its external providers are not yet ported). This file is appended to the
++ * generated observer source in ONE translation unit (k70_formal_diag.c).
++ */
++#include <pexpert/pexpert.h>
++#include <machine/machine_routines.h>
++#include "BootstrapMap.h"
++
++_Static_assert(offsetof(boot_args, Video)==40, "early ASM boot video offset");
++_Static_assert(sizeof(Boot_Video)==48, "early ASM ARM64 video layout");
++_Static_assert(offsetof(Boot_Video, v_depth)==40, "early ASM depth offset");
++
++static uint64_t k70_formal_fb_l2[512] __attribute__((aligned(4096)));
++volatile unsigned k70_formal_boot_map_status;
++volatile uintptr_t k70_formal_boot_args_pa;
++extern char ExceptionVectorsBase[];
++
++/* The observer wrappers call k70_log_drop on lock contention. CI1 has no
++ * worker, so a pure atomic counter is sufficient (never re-enter rendering).
++ * File-scope prototype required by -Wmissing-prototypes -Werror. */
++void k70_log_drop(void);
++volatile unsigned k70_log_drop_count;
++void k70_log_drop(void) { __atomic_add_fetch(&k70_log_drop_count, 1, __ATOMIC_RELAXED); }
++
++unsigned k70_formal_bootstrap(const boot_args *, volatile uint64_t *);
++void k70_formal_trap(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,const boot_args *);
++void k70_formal_c_entry(void *);
++void k70_formal_early(void *);
++void k70_formal_after_vm(void);
++void k70_formal_restore_vbar(void);
++void k70_formal_cpu_summary(void);
++void k70_formal_thread_start(void);
++extern void k70_formal_defer_render(unsigned);
++
++__attribute__((no_stack_protector))
++unsigned k70_formal_bootstrap(const boot_args *args, volatile uint64_t *root)
++{
++    if (args->Video.v_baseAddr!=UINT64_C(0xb8000000) || args->Video.v_width!=1440 ||
++        args->Video.v_height!=3200 || args->Video.v_rowBytes!=5760 ||
++        (args->Video.v_depth & 255)!=32 || args->physBase>UINT64_MAX-args->memSize) {
++        return 0;
++    }
++    k70_formal_boot_map_status=k70_bootstrap_fb_map(root,k70_formal_fb_l2,
++        args->physBase,args->physBase+args->memSize);
++    return k70_formal_boot_map_status;
++}
++
++__attribute__((no_stack_protector))
++void k70_formal_trap(uint64_t esr, uint64_t elr, uint64_t far, uint64_t sctlr,
++    uint64_t tcr, uint64_t ttbr0, uint64_t ttbr1, const boot_args *args)
++{
++    static volatile unsigned entered;
++    if (entered) { return; }
++    entered=1;
++    if (!bp_translated((uintptr_t)args) || !bp_translated((uintptr_t)args+87)) { return; }
++    if (args->Video.v_baseAddr!=UINT64_C(0xb8000000)) { return; }
++    bp_impl_init();
++    bp_impl_bind((uintptr_t)args->Video.v_baseAddr,(unsigned)args->Video.v_width,
++        (unsigned)args->Video.v_height,(unsigned)args->Video.v_rowBytes,
++        (unsigned)args->Video.v_depth & 255);
++    if (!g_screen.bound) { return; }
++    bp_model_row(0,"K70 FORMAL XNU - EARLY EXCEPTION",BP_WHITE,BP_RED);
++    const uint64_t values[]={esr,elr,far,sctlr,tcr,ttbr0,ttbr1};
++    for (unsigned i=0;i<7;i++) {
++        char line[BP_MAX_COLS+1]; struct bp_out out;
++        bp_out_begin(&out,line);
++        switch(i) {
++        case 0: bp_out_puts(&out,"ESR_EL1   "); break;
++        case 1: bp_out_puts(&out,"ELR_EL1   "); break;
++        case 2: bp_out_puts(&out,"FAR_EL1   "); break;
++        case 3: bp_out_puts(&out,"SCTLR_EL1 "); break;
++        case 4: bp_out_puts(&out,"TCR_EL1   "); break;
++        case 5: bp_out_puts(&out,"TTBR0_EL1 "); break;
++        default: bp_out_puts(&out,"TTBR1_EL1 "); break;
++        }
++        bp_out_hex(&out,values[i],16);
++        bp_model_row(i+2,line,BP_WHITE,BP_BLACK);
++    }
++    bp_model_row(10,"Stopped in early XNU; no automatic retry",BP_AMBER,BP_BLACK);
++    bp_flush();
++}
++
++void k70_formal_c_entry(void *opaque)
++{
++    const boot_args *args=opaque;
++    (void)args;
++    /* init first: the series' own boot_progress_init in arm_init runs later
++     * and would clear these earliest markers from the log history. */
++    boot_progress_init();
++    boot_progress_stage("K70 FORMAL: arm_init C entered");
++}
++
++/* Cache video geometry; do NOT restore VBAR here (v2 separation). */
++static uint64_t k70_fb_pa;
++static unsigned k70_fb_width, k70_fb_height, k70_fb_stride, k70_fb_depth;
++void k70_formal_early(void *opaque)
++{
++    const boot_args *args=opaque;
++    k70_fb_pa = args->Video.v_baseAddr;
++    k70_fb_width = (unsigned)args->Video.v_width;
++    k70_fb_height = (unsigned)args->Video.v_height;
++    k70_fb_stride = (unsigned)args->Video.v_rowBytes;
++    k70_fb_depth = (unsigned)args->Video.v_depth & 0xff;
++    boot_progress_stage("K70 FORMAL: PE_init_platform returned; geometry cached");
++}
++
++/* After arm_vm_init: kernel-owned mapping + marker. */
++void k70_formal_after_vm(void)
++{
++    /* arm_vm_init prebuilds L3 pages for ONE framebuffer mapping. The native
++     * PE_create_console/initialize_screen path will do that mapping. Do NOT
++     * call ml_io_map_wcomb here: a second mapping walks off the prebuilt L3
++     * boundary and pmap_map_bd() panics. Stay passive: keep the log/console
++     * capture active, defer only pixel rendering until initialize_screen's
++     * boot_progress_bind() succeeds. */
++    if (k70_fb_pa != UINT64_C(0xb8000000) || k70_fb_width != 1440 ||
++        k70_fb_height != 3200 || k70_fb_stride != 5760 || k70_fb_depth != 32) {
++        boot_progress_stage("K70 FORMAL: after_vm geometry refused");
++        return;
++    }
++    k70_formal_defer_render(1);
++    boot_progress_stage("K70 FORMAL: arm_vm_init returned; render deferred to native FB bind");
++}
++
++void k70_formal_restore_vbar(void)
++{
++    __asm__ volatile ("msr vbar_el1, %0\n\tisb" :: "r"(ExceptionVectorsBase) : "memory");
++}
++
++/* CI1: only the decisive marker before IOFindBSDRoot; no armcpu_* dependency. */
++void k70_formal_cpu_summary(void)
++{
++    boot_progress_stage("K70 FORMAL: reached bsd_init, IOFindBSDRoot next");
++}
++
++/* CI2 placeholder: thread_start observer comes in round 2 with real providers. */
++void k70_formal_thread_start(void)
++{
++    boot_progress_stage("K70 FORMAL: initialize_screen done, CI2 worker TBD");
++}
++
+--- /dev/null
++++ b/pexpert/arm/FramebufferGuard.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#ifndef K70_FRAMEBUFFER_GUARD_H
++#define K70_FRAMEBUFFER_GUARD_H
++#include <stdint.h>
++typedef int (*k70_probe)(uint64_t va, uint64_t *pa, void *context);
++static inline int
++k70_framebuffer_valid(uint64_t va, uint64_t pa, unsigned width, unsigned height,
++    unsigned stride, unsigned depth, k70_probe probe, void *context)
++{
++    uint64_t bytes, end, at, translated;
++    if (!probe || !va || (va & 3) || depth != 32 ||
++        width < 320 || width > 8192 || height < 240 || height > 8192 ||
++        (stride & 3) || stride < (uint64_t)width * 4 ||
++        stride > (uint64_t)width * 4 + 16384) {
++        return 0;
++    }
++    bytes = (uint64_t)stride * height;
++    /* Restrict stores to this K70's known display carveout, never general RAM. */
++    if (pa < UINT64_C(0xb8000000) || pa >= UINT64_C(0xbab00000) ||
++        bytes > UINT64_C(0xbab00000) - pa || bytes - 1 > UINT64_MAX - va) {
++        return 0;
++    }
++    end = va + bytes - 1;
++    at = va;
++    for (;;) {
++        /* The architecture adapter must use a privileged WRITE translation. */
++        if (!probe(at, &translated, context) || translated != pa + (at - va)) {
++            return 0;
++        }
++        if (at == end) {
++            return 1;
++        }
++        if (end - at < 4096 - (at & 4095)) {
++            at = end;
++        } else {
++            at += 4096 - (at & 4095);
++        }
++    }
++}
++#endif
++
+--- /dev/null
++++ b/pexpert/arm/Font.h
+@@ -0,0 +1,93 @@
++/**
++  Copyright (C) 2008, The Android Open Source Project, All rights reserved.
++
++  Redistribution and use in source and binary forms, with or without
++  modification, are permitted provided that the following conditions are met:
++
++  - Redistributions of source code must retain the above copyright
++    notice, this list of conditions and the following disclaimer.
++
++  - Redistributions in binary form must reproduce the above
++    copyright notice, this list of conditions and the following
++    disclaimer in the documentation and/or other materials provided
++    with the distribution.
++
++  THIS SOFTWARE IS PROVIDED "AS IS" AND ANY EXPRESS OR IMPLIED
++  WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
++  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT
++  ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS
++  BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++  CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++  SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR
++  BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
++  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
++  OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
++  IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++**/
++
++#ifndef _FONT_H_
++#define _FONT_H_
++
++//
++// Font Dimension
++//
++#define FONT_WIDTH  5
++#define FONT_HEIGHT 16
++
++//
++// 5x12 Font
++//
++#define GLYPH_FONT                        \
++{                                         \
++  0x0000000000000000, 0x0842108000020084, \
++  0x0005294000000000, 0x15F528000000295F, \
++  0x1C52F88000023E94, 0x088556400004D542, \
++  0x04528800000B2725, 0x0002108000000000, \
++  0x0421108800821042, 0x1084108200221108, \
++  0x0957548000000000, 0x3E42000000000084, \
++  0x0000000000223000, 0x3E00000000000000, \
++  0x0000000000471000, 0x0884420000008442, \
++  0x2318A88000022A31, 0x08429880000F9084, \
++  0x1108C5C0000F8444, 0x1C4443E000074610, \
++  0x14A62100000423E9, 0x26D087E000074610, \
++  0x1E10C5C000074631, 0x088443E000010844, \
++  0x1D18C5C000074631, 0x3D18C5C000074610, \
++  0x08E2000000471000, 0x08E2000000223000, \
++  0x0222220000082082, 0x01F00000000003E0, \
++  0x2082082000008888, 0x1108C5C000020084, \
++  0x2B98C5C0000F05B5, 0x2318A8800008C63F, \
++  0x1D2949E00007CA52, 0x0210C5C000074421, \
++  0x252949E00007CA52, 0x1E1087E0000F8421, \
++  0x1E1087E000008421, 0x0210C5C000074639, \
++  0x3F18C6200008C631, 0x084211C000071084, \
++  0x1084238000032508, 0x0654C6200008C525, \
++  0x02108420000F8421, 0x2B5DC6200008C631, \
++  0x2B59CE200008C739, 0x2318C5C000074631, \
++  0x1F18C5E000008421, 0x2318C5C001075631, \
++  0x1F18C5E00008C525, 0x1C10C5C000074610, \
++  0x084213E000021084, 0x2318C62000074631, \
++  0x1518C6200002114A, 0x2B18C620000556B5, \
++  0x08A546200008C54A, 0x08A5462000021084, \
++  0x088443E0000F8442, 0x0421084E00E10842, \
++  0x0821042000084108, 0x1084210E00E42108, \
++  0x0008A88000000000, 0x0000000001F00000, \
++  0x0000010400000000, 0x20E00000000B663E, \
++  0x22F084200007C631, 0x22E0000000074421, \
++  0x23E84200000F4631, 0x22E000000007443F, \
++  0x1E21498000010842, 0x22E000001D187A31, \
++  0x26D084200008C631, 0x0860100000071084, \
++  0x10C020000C94A108, 0x0A9084200008A4A3, \
++  0x084210C000071084, 0x2AB000000008D6B5, \
++  0x26D000000008C631, 0x22E0000000074631, \
++  0x22F000000210BE31, 0x23E0000021087A31, \
++  0x26D0000000008421, 0x22E0000000074506, \
++  0x04F1080000064842, 0x23100000000B6631, \
++  0x2310000000022951, 0x23100000000556B5, \
++  0x151000000008A884, 0x231000001D185B31, \
++  0x11F00000000F8444, 0x0642109801821084, \
++  0x0842108000021084, 0x3042108300321084, \
++  0x0004D64000000000, 0x0000000000000000  \
++};
++
++#endif /* _FONT_H_ */
++
+--- /dev/null
++++ b/pexpert/arm/BootstrapMap.h
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#ifndef K70_BOOTSTRAP_MAP_H
++#define K70_BOOTSTRAP_MAP_H
++#include <stdint.h>
++#include <stddef.h>
++
++/* K70 runs the native 4 KiB kernel. The fixed indices below (root[2] -> L2
++ * table[448..456], 2 MiB blocks) are only valid for 4 KiB / L2=2MiB / 512-entry
++ * tables. Refuse to compile the mapping helper under any other geometry. */
++#ifdef ARM_PGBYTES
++#if ARM_PGBYTES != 4096
++#error "k70_bootstrap_fb_map requires ARM_PGBYTES == 4096"
++#endif
++#endif
++
++/* 4 KiB tables, 2 MiB blocks; EL1 RW, XN/PXN, outer-shareable Normal NC.
++ * XNU's non-Apple MAIR index 1 is CACHE_ATTRINDX_WRITECOMB. */
++#define K70_FB_BLOCK_FLAGS UINT64_C(0x0060000000000605)
++static inline int k70_owned_page(uintptr_t page, uint64_t lo, uint64_t hi)
++{
++    return !(page & 4095) && hi >= lo && hi-lo >= 4096 &&
++        page >= lo && page <= hi-4096;
++}
++
++/* Called with MMU off, only on the boot CPU. It can add missing mappings,
++ * never replace a descriptor or dereference a table outside the owned window.
++ * Nine blocks cover the 1440*3200*4 framebuffer, wholly inside its carveout. */
++static inline int k70_bootstrap_fb_map(volatile uint64_t *root,
++    volatile uint64_t *spare, uint64_t lo, uint64_t hi)
++{
++    if (hi < lo || (lo < UINT64_C(0xbab00000) && hi > UINT64_C(0xb8000000)) ||
++        !k70_owned_page((uintptr_t)root,lo,hi)) { return 0; }
++    uint64_t descriptor=root[2];
++    volatile uint64_t *table;
++    if (!descriptor) {
++        if (!k70_owned_page((uintptr_t)spare,lo,hi) || spare==root) { return 0; }
++        table=spare;
++    } else {
++        if ((descriptor & 3)!=3) { return 0; }
++        uintptr_t address=descriptor & UINT64_C(0x0000fffffffff000);
++        if (!k70_owned_page(address,lo,hi) || address==(uintptr_t)root) { return 0; }
++        table=(volatile uint64_t *)address;
++    }
++    for (unsigned i=448; descriptor && i<457; i++) {
++        uint64_t wanted=(UINT64_C(0xb8000000)+(i-448)*UINT64_C(0x200000))|K70_FB_BLOCK_FLAGS;
++        if (table[i] && table[i]!=wanted) { return 0; }
++    }
++    if (!descriptor) {
++        for (unsigned i=0;i<512;i++) { table[i]=0; }
++    }
++    for (unsigned i=448;i<457;i++) {
++        table[i]=(UINT64_C(0xb8000000)+(i-448)*UINT64_C(0x200000))|K70_FB_BLOCK_FLAGS;
++    }
++    if (!descriptor) { root[2]=(uintptr_t)table|3; }
++    return 1;
++}
++#endif
++
+--- /dev/null
++++ b/osfmk/arm64/k70_formal_entry.s
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Included by start.s; only x9..x15 and NZCV are scratch in K70_MARK.
++// Offsets are statically checked against the actual ARM64 boot_args in C.
++.macro K70_MARK args, colour, band
++    ldr x9, [\args, #40]
++    mov x10, #0xb8000000
++    cmp x9, x10
++    b.ne Lk70_skip\@
++    ldr x10, [\args, #56]
++    mov x11, #5760
++    cmp x10, x11
++    b.ne Lk70_skip\@
++    ldr x10, [\args, #64]
++    cmp x10, #1440
++    b.ne Lk70_skip\@
++    ldr x10, [\args, #72]
++    cmp x10, #3200
++    b.ne Lk70_skip\@
++    ldr x10, [\args, #80]
++    and x10, x10, #255
++    cmp x10, #32
++    b.ne Lk70_skip\@
++    // Repaint the loader-sized top 200 rows, beyond the curved bezel.
++    // band remains a callsite ID; all stages use this same bounded area.
++    mov x10, #0x9400
++    movk x10, #0x11, lsl #16   // 5760 * 200 = 1152000 bytes
++    // After the MMU is on, a refused map must not turn a marker into a fault.
++    // Validate every touched page as writable and identity-mapped; restore PAR.
++    mrs x13, SCTLR_EL1
++    tbz x13, #0, Lk70_valid\@
++    mrs x15, PAR_EL1
++    mov x13, x9
++    add x14, x9, x10
++Lk70_probe\@:
++    at s1e1w, x13
++    isb
++    mrs x11, PAR_EL1
++    tbnz x11, #0, Lk70_probe_failed\@
++    and x11, x11, #0x000ffffffffff000
++    and x12, x13, #0xfffffffffffff000
++    cmp x11, x12
++    b.ne Lk70_probe_failed\@
++    add x13, x12, #4096
++    cmp x13, x14
++    b.lo Lk70_probe\@
++    msr PAR_EL1, x15
++    b Lk70_valid\@
++Lk70_probe_failed\@:
++    msr PAR_EL1, x15
++    b Lk70_skip\@
++Lk70_valid\@:
++    mov w12, #(\colour & 0xffff)
++    movk w12, #((\colour >> 16) & 0xffff), lsl #16
++Lk70_paint\@:
++    stp w12, w12, [x9], #8
++    subs x10, x10, #8
++    b.ne Lk70_paint\@
++    dsb sy
++Lk70_skip\@:
++.endmacro
++
++// Inline the call wrapper: preserve the original arm_init LR, not a BL return.
++.macro K70_PREPARE_DISPLAY
++    // Original SP is a future KVA. Use a physical stack for the MMU-off C call.
++    // AAPCS preserves x19/x27/x28 across that call.
++    mov x27, sp
++    mov x28, lr
++    adrp x9, EXT(k70_formal_fault_stack)@page
++    add x9, x9, EXT(k70_formal_fault_stack)@pageoff
++    add x9, x9, #4, lsl #12
++    mov sp, x9
++    mrs x19, CPACR_EL1
++    orr x9, x19, #(3 << 20)
++    msr CPACR_EL1, x9
++    isb
++    mov x0, x20
++    mov x1, x25
++    bl EXT(k70_formal_bootstrap)
++    msr CPACR_EL1, x19
++    isb
++    mov sp, x27
++    mov lr, x28
++.endmacro
++
++// Emit helpers after the original start code so reset-vector layout stays intact.
++.macro K70_ENTRY_HELPERS
++    .text
++    .align 2
++    .globl EXT(k70_formal_early_exception)
++LEXT(k70_formal_early_exception)
++    msr DAIFSet, #15
++    adrp x9, EXT(k70_formal_fault_stack)@page
++    add x9, x9, EXT(k70_formal_fault_stack)@pageoff
++    add x9, x9, #4, lsl #12
++    mov sp, x9
++    mrs x9, CPACR_EL1
++    orr x9, x9, #(3 << 20)
++    msr CPACR_EL1, x9
++    isb
++    mrs x0, ESR_EL1
++    mrs x1, ELR_EL1
++    mrs x2, FAR_EL1
++    mrs x3, SCTLR_EL1
++    mrs x4, TCR_EL1
++    mrs x5, TTBR0_EL1
++    mrs x6, TTBR1_EL1
++    adrp x9, EXT(k70_formal_boot_args_pa)@page
++    add x9, x9, EXT(k70_formal_boot_args_pa)@pageoff
++    ldr x7, [x9]
++    bl EXT(k70_formal_trap)
++Lk70_fault_park:
++    wfe
++    b Lk70_fault_park
++    .comm EXT(k70_formal_fault_stack),16384,4
++.endmacro
++

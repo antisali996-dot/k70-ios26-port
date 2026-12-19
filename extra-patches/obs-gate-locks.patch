@@ -1,0 +1,62 @@
+--- a/osfmk/kern/boot_progress.h
++++ b/osfmk/kern/boot_progress.h
+@@ -2,6 +2,11 @@
+ #ifndef XNU_BOOT_PROGRESS_H
+ #define XNU_BOOT_PROGRESS_H
+ #include <stdint.h>
++#include <stdbool.h>
++/* K70 gate-wait record API (cross-TU kernel symbol). */
++void k70_gate_record_wait(uint64_t, uint64_t, uint64_t, uint64_t,
++    uint64_t, uint64_t, uint64_t, uint64_t);
++bool k70_gate_holder_for(uint64_t, uint64_t, uint64_t *, uint64_t *, uint64_t *);
+ #if 1 /* K70 diagnostic backend */
+ void boot_progress_init(void);
+ void boot_progress_start(void);
+--- a/osfmk/kern/locks.c
++++ b/osfmk/kern/locks.c
+@@ -2821,6 +2821,27 @@
+ 	panic("Too many refs taken on gate. gate %p data %lx turnstile %p refs %d flags %x", gate, gate->gt_data, gate->gt_turnstile, gate->gt_refs, gate->gt_flags);
+ }
+ 
++
++/* K70 gate-wait observation: PID1 filter + identity captured at function entry,
++ * before any gate interlock. No allocation/lookup/output/locks in the recorder
++ * (record lives in sched_prim.c; API declared in boot_progress.h). */
++struct proc;
++extern int proc_pid(struct proc *);
++extern void *get_bsdthreadtask_info(thread_t);
++extern task_t get_threadtask(thread_t);
++extern void k70_gate_record_wait(uint64_t, uint64_t, uint64_t, uint64_t,
++    uint64_t, uint64_t, uint64_t, uint64_t);
++
++static inline bool
++k70_gate_pid1(uint64_t *tid, uint64_t *task)
++{
++	void *p = get_bsdthreadtask_info(current_thread());
++	if (p == NULL || proc_pid(p) != 1) return false;
++	*tid = (uint64_t)thread_tid(current_thread());
++	*task = (uint64_t)(uintptr_t)get_threadtask(current_thread());
++	return true;
++}
++
+ static gate_wait_result_t
+ gate_wait(gate_t* gate,
+     wait_interrupt_t interruptible,
+@@ -2836,10 +2857,17 @@
+ 	bool waiters;
+ 
+ 	gate_verify(gate);
++	uint64_t k70_tid = 0, k70_task = 0;
++	bool k70_watch = k70_gate_pid1(&k70_tid, &k70_task);
++	uint64_t k70_ra0 = (uint64_t)(uintptr_t)__builtin_return_address(0);
+ 
+ 	gate_ilock(gate);
+ 	state = ordered_load_gate(gate);
+ 	holder = GATE_STATE_TO_THREAD(state);
++	if (k70_watch)
++		k70_gate_record_wait(k70_tid, k70_task, (uint64_t)(uintptr_t)gate,
++		    (uint64_t)state, (uint64_t)(uintptr_t)holder,
++		    (uint64_t)interruptible, deadline, k70_ra0);
+ 
+ 	if (holder == NULL) {
+ 		gate_not_closed_panic(gate, true);

@@ -1,0 +1,41 @@
+diff --git a/NativeAES.cpp b/NativeAES.cpp
+index febdc09..d8e23af 100644
+--- a/NativeAES.cpp
++++ b/NativeAES.cpp
+@@ -133,15 +133,33 @@ static bool knownAnswerTest(NativeAES *provider)
+   return result;
+ }
+ 
++#if defined(XNU_NATIVE_AES_OBS) && XNU_NATIVE_AES_OBS
++extern "C" void k70_obs_append(const char *line);
++#define NAES_OBS(s) k70_obs_append(s)
++#else
++#define NAES_OBS(s) do { } while (0)
++#endif
++
+ bool NativeAES::start(IOService *provider)
+ {
+-  if (!g_crypto_funcs || !g_crypto_funcs->ccaes_cbc_encrypt || !g_crypto_funcs->ccaes_cbc_decrypt ||
+-      !IOService::start(provider)) return false;
++  NAES_OBS("NAES start enter");
++  if (!g_crypto_funcs) { NAES_OBS("NAES no g_crypto_funcs"); return false; }
++  if (!g_crypto_funcs->ccaes_cbc_encrypt) { NAES_OBS("NAES no cbc_encrypt"); return false; }
++  if (!g_crypto_funcs->ccaes_cbc_decrypt) { NAES_OBS("NAES no cbc_decrypt"); return false; }
++  NAES_OBS("NAES crypto funcs ok");
++  if (!IOService::start(provider)) { NAES_OBS("NAES super start FAILED"); return false; }
++  NAES_OBS("NAES super start ok");
++  NAES_OBS("NAES KAT begin");
+   native_aes_kat_status = knownAnswerTest(this) ? 1 : 2;
+-  if (native_aes_kat_status != 1) return false;
++  if (native_aes_kat_status != 1) {
++    NAES_OBS(native_aes_kat_status == 2 ? "NAES KAT FAILED" : "NAES KAT unknown");
++    return false;
++  }
++  NAES_OBS("NAES KAT passed");
+   setProperty("NativeAESSoftwareKeysOnly", true);
+   native_aes_registered = 1;
+   registerService();
++  NAES_OBS("NAES registered");
+   return true;
+ }
+ 

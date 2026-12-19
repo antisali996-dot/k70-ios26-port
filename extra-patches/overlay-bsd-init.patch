@@ -1,0 +1,11 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1367,6 +1367,8 @@
+ 	u_int32_t       flags;
+ 	kern_return_t   err;
+ 
++	extern void k70_formal_cpu_summary(void);
++	k70_formal_cpu_summary();
+ 	err = IOFindBSDRoot(rootdevice, sizeof(rootdevice), &rootdev, &flags);
+ 	if (err) {
+ 		printf("setconf: IOFindBSDRoot returned an error (%d);"
