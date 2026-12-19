@@ -1,12 +1,11 @@
 --- a/pexpert/arm/k70_formal_diag.c
 +++ b/pexpert/arm/k70_formal_diag.c
-@@ -39,6 +39,29 @@
+@@ -39,6 +39,28 @@
  #define BP_LOG_LINES    40
  #define BP_PANEL_LINES   6
  
-+#include <IOKit/IOLib.h>
 +#include <kern/thread.h>
-+#include <kern/misc_protos.h>
++extern void IOSleep(unsigned int);
 +
 +/* K70 persistent boot log: mirror the scrolling text into a RAM ring and let a kernel thread
 + * copy it to the UFS log window (last 32 MiB of the unixnu partition) every second while the
@@ -30,7 +29,7 @@
  /* Colours, 0x00RRGGBB. */
  #define BP_BLACK   0xFF000000u
  #define BP_WHITE   0xFFFFFFFFu
-@@ -422,6 +445,7 @@
+@@ -422,6 +444,7 @@
  	g_state.log_number[g_state.log_row] = g_state.log_count;
  	g_state.log[g_state.log_row][0] = 0;
  	g_state.line_dirty = 0;
@@ -38,7 +37,7 @@
  }
  
  static void
-@@ -441,6 +465,7 @@
+@@ -441,6 +464,7 @@
  	slot[length] = character;
  	slot[length + 1u] = 0;
  	g_state.line_dirty = 1;
@@ -46,7 +45,7 @@
  }
  
  /* ------------------------------------------------------------------------------- event handlers */
-@@ -749,6 +774,70 @@
+@@ -749,6 +773,70 @@
  }
  
  
@@ -111,13 +110,13 @@
 +{
 +	thread_t thread;
 +	if (__atomic_exchange_n (&k70_log_started, 1u, __ATOMIC_ACQ_REL)) return;
-+	if (kernel_thread_start_priority (k70_log_writer, 0, MINPRI_KERNEL, &thread) == KERN_SUCCESS) thread_deallocate (thread);
++	if (kernel_thread_start_priority (k70_log_writer, 0, 80, &thread) == KERN_SUCCESS) thread_deallocate (thread);
 +}
 +
  static unsigned char k70_observer_busy;
  void boot_progress_init(void) {
      if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
-@@ -759,6 +848,7 @@
+@@ -759,6 +847,7 @@
      if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
      bp_impl_start();
      __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
