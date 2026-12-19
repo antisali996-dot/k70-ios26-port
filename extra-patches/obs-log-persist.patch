@@ -46,7 +46,7 @@
  }
  
  /* ------------------------------------------------------------------------------- event handlers */
-@@ -749,6 +774,132 @@
+@@ -749,6 +774,151 @@
  }
  
  
@@ -58,6 +58,23 @@
 +#define K70_LOG_VERSION 2u
 +#define K70_LOG_STATE_OFFSET 128u
 +#define K70_LOG_STRING_LEN 80u
++static uint32_t
++k70_log_panel_sum (void)
++{
++	const char *fields[6];
++	uint32_t sum = 0;
++	unsigned int field, index;
++	fields[0] = g_state.last;
++	fields[1] = g_state.process;
++	fields[2] = g_state.brk;
++	fields[3] = g_state.abort_line;
++	fields[4] = g_state.exit_line;
++	fields[5] = g_state.critical;
++	for (field = 0; field < 6u; field++) {
++		for (index = 0; index < K70_LOG_STRING_LEN; index++) sum = sum * 33u + (uint8_t)fields[field][index];
++	}
++	return sum;
++}
 +
 +struct k70_log_header {
 +	uint64_t magic;
@@ -114,7 +131,7 @@
 +k70_log_writer (void *argument, wait_result_t result)
 +{
 +	uint64_t first = 0, blocks = 0;
-+	uint32_t sequence = 0, last_head = 0xffffffffu;
++	uint32_t sequence = 0, last_head = 0xffffffffu, last_panel = 0xffffffffu;
 +	uint64_t boot_id = k70_log_counter ();
 +	uint64_t frequency = k70_log_counter_freq ();
 +	int opened = 0;
@@ -126,7 +143,8 @@
 +		}
 +		if (opened) {
 +			uint32_t head = __atomic_load_n (&k70_text_head, __ATOMIC_ACQUIRE);
-+			if (head != last_head) {
++			uint32_t panel = k70_log_panel_sum ();
++			if (head != last_head || panel != last_panel) {
 +				uint32_t length = head < K70_TEXT_RING ? head : K70_TEXT_RING;
 +				uint32_t start = head - length;
 +				struct k70_log_header header;
@@ -147,8 +165,8 @@
 +				header.faults = g_state.faults;
 +				header.breakpoints = g_state.breakpoints;
 +				header.log_count = g_state.log_count;
-+				header.reserved0 = 0;
-+				header.reserved1 = 0;
++				header.reserved0 = now;
++				header.reserved1 = frequency;
 +				for (index = 0; index < 4096; index++) k70_log_header_block[index] = 0;
 +				for (index = 0; index < sizeof (header); index++) k70_log_header_block[index] = ((const uint8_t *)&header)[index];
 +				k70_log_copy_string (k70_log_header_block + K70_LOG_STATE_OFFSET + 0u * K70_LOG_STRING_LEN, g_state.last);
@@ -160,6 +178,7 @@
 +				if (native_ufs_log_write (1, K70_LOG_TEXT_BLOCKS, k70_log_text_block)) {
 +					if (native_ufs_log_sync () && native_ufs_log_write (0, 1, k70_log_header_block) && native_ufs_log_sync ()) {
 +						last_head = head;
++						last_panel = panel;
 +					}
 +				}
 +			}
@@ -179,7 +198,7 @@
  static unsigned char k70_observer_busy;
  void boot_progress_init(void) {
      if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
-@@ -756,6 +907,7 @@
+@@ -756,6 +926,7 @@
      __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
  }
  void boot_progress_start(void) {
