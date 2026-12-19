@@ -110,7 +110,7 @@
 +{
 +	thread_t thread;
 +	if (__atomic_exchange_n (&k70_log_started, 1u, __ATOMIC_ACQ_REL)) return;
-+	if (kernel_thread_start_priority (k70_log_writer, 0, 80, &thread) == KERN_SUCCESS) thread_deallocate (thread);
++	if (kernel_thread_start (k70_log_writer, 0, &thread) == KERN_SUCCESS) thread_deallocate (thread);
 +}
 +
  static unsigned char k70_observer_busy;
