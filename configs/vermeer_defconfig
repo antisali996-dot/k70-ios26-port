@@ -47,6 +47,13 @@ CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
 # CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata" keeps only the 544-byte signed header in the boot
 # image and leaves the block tables in the userdata image, which is what lets the payload stay
 # inside the fastboot size limit.
+# 4 KiB CPU pages: the dyld shared cache and iOS 26 binaries are signed in 16 KiB
+# CodeDirectory blocks (pageSize 14). The 4 KiB kernel accepts them only through
+# native-4k-signature-hash-cache, which derives 4 KiB page digests from each verified
+# 16 KiB block. Without it cs_validate_codedirectory rejects page shift 14 and dyld
+# cannot register/load the shared cache (libSystem.B.dylib missing).
+CONFIG_XNU_ARM64_16K_PAGES=n
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
 CONFIG_XNU_SOURCE_STORAGE=y
 CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
 CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a"
