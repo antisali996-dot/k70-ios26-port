@@ -174,7 +174,7 @@ panic_screen = false
 # kt_fixed_zones=120 sizes the fixed kalloc zones (kalloc.c:463 TUNABLE). -no_slto_panic
 # keeps the SLTO check from panicking (startup.c:575). Both are memory/startup switches that
 # do not depend on board hardware, and the reference board passes them for this profile.
-kernel_args = ["-v", "serial=3", "debug=0x144", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "native-source-storage=1", "native-ufs-root=1", "vermeer-root-partition=unixnu"]
+kernel_args = ["-v", "serial=3", "debug=0x144", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "native-source-storage=1", "native-ufs-root=1", "vermeer-root-partition=unixnu", "log=1"]
 
 # The signed root-policy sidecar. build-sheng-source-storage.py assembles it from
 # scripts/policies/<build>/{OS,SystemOS} as a VROOTB01 container, and the payload step copies it

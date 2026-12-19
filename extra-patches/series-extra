@@ -15,3 +15,4 @@ obs-task-snapshot.patch
 obs-breadcrumb.patch
 obs-gate-locks.patch
 obs-gate-life.patch
+obs-log-persist.patch
