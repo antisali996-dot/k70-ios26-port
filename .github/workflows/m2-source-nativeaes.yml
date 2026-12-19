@@ -75,8 +75,7 @@ jobs:
           test -f "$GITHUB_WORKSPACE/board.toml" || { echo "board.toml missing"; exit 1; }
           git init -q UniXNU-vermeer
           git -C UniXNU-vermeer remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '
-')
+          HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '[:space:]')
           git -C UniXNU-vermeer -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $HEADER" fetch -q --depth 1 origin "$GITHUB_SHA"
           git -C UniXNU-vermeer checkout -q FETCH_HEAD
           test "$(git -C UniXNU-vermeer rev-parse HEAD)" = "$GITHUB_SHA"
