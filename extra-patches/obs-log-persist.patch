@@ -1,9 +1,10 @@
 --- a/pexpert/arm/k70_formal_diag.c
 +++ b/pexpert/arm/k70_formal_diag.c
-@@ -39,6 +39,37 @@
+@@ -39,6 +39,38 @@
  #define BP_LOG_LINES    40
  #define BP_PANEL_LINES   6
  
++#include <IOKit/IOPlatformExpert.h>
 +#include <kern/thread.h>
 +#include <pexpert/pexpert.h>
 +extern void IOSleep(unsigned int);
@@ -38,7 +39,7 @@
  /* Colours, 0x00RRGGBB. */
  #define BP_BLACK   0xFF000000u
  #define BP_WHITE   0xFFFFFFFFu
-@@ -422,6 +453,7 @@
+@@ -422,6 +454,7 @@
  	g_state.log_number[g_state.log_row] = g_state.log_count;
  	g_state.log[g_state.log_row][0] = 0;
  	g_state.line_dirty = 0;
@@ -46,7 +47,7 @@
  }
  
  static void
-@@ -441,6 +473,7 @@
+@@ -441,6 +474,7 @@
  	slot[length] = character;
  	slot[length + 1u] = 0;
  	g_state.line_dirty = 1;
@@ -54,7 +55,7 @@
  }
  
  /* ------------------------------------------------------------------------------- event handlers */
-@@ -746,8 +779,273 @@
+@@ -746,8 +780,280 @@
  	bp_out_dec(&out, code);
  	bp_copy(g_state.exit_line, line);
  	bp_refresh();
@@ -77,6 +78,9 @@
 +#define K70_LOG_STRING_LEN 80u
 +#define K70_LOG_REASON_OFFSET 608u
 +#define K70_LOG_REASON_MAGIC 0x5237304bu             /* "K70R" in block0 at offset 608 */
++#define K70_LOG_IO_OFFSET 632u
++#define K70_LOG_IO_MAGIC 0x4f49374bu                 /* "K7IO" */
++#define K70_LOG_IO_VERSION 1u
 +#define K70_REBOOT_NONE 0u
 +#define K70_REBOOT_PID1_FATAL 1u
 +#define K70_REBOOT_IDLE 2u
@@ -211,6 +215,11 @@
 +	k70_log_put_u32 (k70_log_header_block, K70_LOG_REASON_OFFSET + 12u, k70_log_elapsed_secs);
 +	k70_log_put_u32 (k70_log_header_block, K70_LOG_REASON_OFFSET + 16u, k70_log_auto_reboot_secs);
 +	k70_log_put_u32 (k70_log_header_block, K70_LOG_REASON_OFFSET + 20u, k70_log_auto_reboot_max_secs);
++	uint64_t reads = __atomic_load_n (&native_ufs_block_reads, __ATOMIC_RELAXED);
++	k70_log_put_u32 (k70_log_header_block, K70_LOG_IO_OFFSET + 0u, K70_LOG_IO_MAGIC);
++	k70_log_put_u32 (k70_log_header_block, K70_LOG_IO_OFFSET + 4u, K70_LOG_IO_VERSION);
++	k70_log_put_u32 (k70_log_header_block, K70_LOG_IO_OFFSET + 8u, (uint32_t)reads);
++	k70_log_put_u32 (k70_log_header_block, K70_LOG_IO_OFFSET + 12u, (uint32_t)(reads >> 32));
 +	if (native_ufs_log_write (1, K70_LOG_TEXT_BLOCKS, k70_log_text_block)) {
 +		if (native_ufs_log_sync () && native_ufs_log_write (0, 1, k70_log_header_block) && native_ufs_log_sync ()) {
 +			k70_log_last_head = head;
@@ -221,12 +230,11 @@
 +
 +/* K70 (SM8550) EL1 reset back to the default slot. It only asks for a normal PSCI
 + * SYSTEM_RESET; it never touches the slot/SPMI state, so slot A (HyperOS) is default. */
-+extern int (*PE_halt_restart)(unsigned int type);
 +static void __attribute__((noreturn))
 +k70_auto_reboot_now (void)
 +{
 +	if (PE_halt_restart != 0) {
-+		(void)PE_halt_restart (0u); /* kPERestartCPU */
++		(void)PE_halt_restart (kPERestartCPU);
 +	}
 +#if defined(__aarch64__)
 +	__asm__ volatile(
@@ -330,7 +338,7 @@
  
  static unsigned char k70_observer_busy;
  void boot_progress_init(void) {
-@@ -756,6 +1054,7 @@
+@@ -756,6 +1062,7 @@
      __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
  }
  void boot_progress_start(void) {
