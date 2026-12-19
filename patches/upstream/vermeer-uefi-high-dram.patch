@@ -1,0 +1,13 @@
+--- a/Platforms/Xiaomi/vermeerPkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Xiaomi/vermeerPkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -65,6 +65,10 @@
+   // the low entry is hardware-proven there. The K70 SMEM table is not read yet, so only this
+   // conservative low entry is exposed for first boot - the sheng 5 GiB high entry is dropped.
+   {"DRAM bank 1 low", 0x880000000, 0x3B300000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
++  // K70 measured high DRAM (Linux /proc/iomem System RAM 0x8c0000000..0xaffffefff):
++  // the whole clean 9 GiB high bank as conventional memory, so DarwinBoot's bounded
++  // 8 GiB window (floor 0x8C0000000, end <= 0xAFFFFF000) finds one contiguous free run.
++  {"DRAM bank 2 high", 0x8C0000000, 0x23FFFF000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+   {"IMEM Base", 0x14680000, 0x0002A000, NoHob, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
+   {"IMEM Cookie Base", 0x146AA000, 0x00016000, AddDev, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
+   {"IPC_ROUTER_TOP", 0x00400000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},

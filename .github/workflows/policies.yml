@@ -63,6 +63,7 @@ jobs:
           git -C uefi remote add origin https://github.com/yyx2025/uefi-vermeer.git
           git -C uefi fetch --depth 1 origin 05e5980445e0da43aec5c1c042bd8f966f2dbffd
           git -C uefi checkout --detach FETCH_HEAD
+          git -C uefi apply "$GITHUB_WORKSPACE/patches/upstream/vermeer-uefi-high-dram.patch"
           git init -q UniXNU
           git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
           git -C UniXNU fetch --depth 1 origin 0652390d21868824907753b6046dae2d531f2560
@@ -94,12 +95,14 @@ jobs:
           python3 - <<'PY'
           import hashlib
           import lzma
+          import struct
           from pathlib import Path
           path = Path("firmware-8g/SILICIUM_UEFI.fd")
           image = path.read_bytes()
           assert len(image) == 0x300000, "firmware volume must match the K70 boot shim"
           expanded = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(image[0x10030:])
           assert "VERMEER-8G-BOUNDED".encode("utf-16-le") in expanded, "bounded DarwinBoot was not embedded"
+          assert struct.pack("<QQ", 0x8C0000000, 0x23FFFF000) in expanded, "high 9 GiB DRAM bank is not in the memory map"
           value = hashlib.sha256(image).hexdigest()
           (path.parent / "SHA256SUMS.txt").write_text(f"{value}  {path.name}\n", encoding="ascii")
           print(value)
