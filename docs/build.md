@@ -83,6 +83,15 @@ Output: `out/vermeer/<profile>/vermeer/kernel/kernel.macho` plus `kernel.json`.
 `kernel.json` reports `mapping_complete`, `missing`, `stubbed`, the collection
 slide, and the per-segment old→new layout. `missing` and `stubbed` must be empty.
 
+On a local build, run `scripts/patch-amfi-23g90-split.py` after the kernel build with
+`--require-site-rebound` and `--native-nm` from `xcrun nm -gU` on the native kernel
+named in `kernel.json` (checked against `inputs.native_sha256`). It writes patched
+`kernel.macho`, `kernel.json`, and `kernel.patch-evidence.json`; copy the first two back
+over the output directory. The CI workflow runs the same post-prelink compensation: it
+changes only the AMFI `vnode_check_signature` free-length reader at donor
+`0xfffffe0008f05da4` to `mov w9, #12`, so the GOT rebind to `_unixnu_kernel_stack_shift`
+(15) does not turn that second reader into 32 KiB rounding.
+
 ## 6. Root container (M3–M4)
 
 ```sh

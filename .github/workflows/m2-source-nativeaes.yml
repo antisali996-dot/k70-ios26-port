@@ -311,6 +311,15 @@ jobs:
               print("  ", f["original"], f["original_size"], f["native_symbol"])
           if got != want:
               raise SystemExit("fixture inputs do not match this donor")
+          sites = rec.get("sites", [])
+          print("sites:", sites)
+          if len(sites) != 1:
+              raise SystemExit("expected exactly one reviewed site in fixture")
+          site = sites[0]
+          if (site.get("site") != "0xfffffe0007fa5418" or
+                  site.get("native_symbol") != "_unixnu_kernel_stack_shift" or
+                  not site.get("evidence")):
+              raise SystemExit("expected AMFI site 0xfffffe0007fa5418 to _unixnu_kernel_stack_shift with evidence")
           PY
 
       - name: Enable SoftwareAES on the source baseline
@@ -501,6 +510,54 @@ jobs:
             done
             exit "$RC"
           fi
+
+      - name: Bind the 23G90 AMFI stack-shift site and compensate the free-length reader
+        if: success()
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          KDIR="out/vermeer/$PROFILE_DIR/vermeer/kernel"
+          test -f "$KDIR/kernel.macho" || { echo "missing $KDIR/kernel.macho"; exit 1; }
+          test -f "$KDIR/kernel.json" || { echo "missing $KDIR/kernel.json"; exit 1; }
+          NATIVE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["native"])' "$KDIR/kernel.json")
+          WANT_NATIVE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["inputs"]["native_sha256"])' "$KDIR/kernel.json")
+          if [ -z "$NATIVE" ] || [ ! -f "$NATIVE" ]; then
+            echo "native kernel missing: ${NATIVE:-unset}"
+            exit 1
+          fi
+          GOT_NATIVE=$(shasum -a 256 "$NATIVE" | awk '{print $1}')
+          test "$GOT_NATIVE" = "$WANT_NATIVE" || { echo "native sha mismatch: $GOT_NATIVE != $WANT_NATIVE"; exit 1; }
+          xcrun nm -gU "$NATIVE" > "$RUNNER_TEMP/native-nm.txt"
+          OUT="$RUNNER_TEMP/amfi-split"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          python3 "$GITHUB_WORKSPACE/scripts/patch-amfi-23g90-split.py" \
+            --kernel "$KDIR/kernel.macho" \
+            --kernel-json "$KDIR/kernel.json" \
+            --native-nm "$RUNNER_TEMP/native-nm.txt" \
+            --out-dir "$OUT" \
+            --require-site-rebound
+          cp "$OUT/kernel.macho" "$KDIR/kernel.macho"
+          cp "$OUT/kernel.json" "$KDIR/kernel.json"
+          cp "$OUT/kernel.patch-evidence.json" "$KDIR/kernel.patch-evidence.json"
+          python3 - "$KDIR/kernel.json" "$KDIR/kernel.patch-evidence.json" "$KDIR/kernel.macho" <<"PY"
+          import hashlib, json, sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          evidence = json.load(open(sys.argv[2], encoding="utf-8"))
+          kernel_bytes = open(sys.argv[3], "rb").read()
+          kernel_sha = hashlib.sha256(kernel_bytes).hexdigest()
+          print("candidate_sha256:", report.get("candidate_sha256"))
+          print("evidence ok:", evidence.get("ok"))
+          print("slot action:", evidence.get("got_slot", {}).get("action"))
+          print("reader instruction after:", evidence.get("free_reader", {}).get("instruction_after"))
+          assert report.get("candidate_sha256") == kernel_sha, "candidate_sha256 does not match kernel.macho"
+          assert report.get("candidate_bytes") == len(kernel_bytes), "candidate_bytes does not match kernel.macho"
+          assert evidence.get("ok") is True, "patch evidence is not ok"
+          assert evidence.get("candidate_sha256") == kernel_sha, "evidence candidate_sha256 mismatch"
+          assert evidence.get("got_slot", {}).get("action") == "already_unixnu_kernel_stack_shift", "GOT slot was not rebound by the reviewed fixture site"
+          assert evidence.get("free_reader", {}).get("instruction_after") == "89018052", "free-length reader is not mov w9,#12"
+          assert all(evidence.get("checks", {}).values()), "evidence checks are not all true"
+          PY
 
       - name: Capture the failing build and cross-check it against a clean rebuild
         if: always()
