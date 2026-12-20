@@ -580,7 +580,6 @@ index 0000000..1111111
 +#include <stdint.h>
 +#include <stddef.h>
 +#include <sys/types.h>
-+#include <sys/systm.h>
 +#include <kern/thread.h>
 +#include <kern/sched_prim.h>
 +#include <kern/clock.h>
@@ -598,6 +597,7 @@ index 0000000..1111111
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 +extern void IOSleep(unsigned int);
++extern kern_return_t thread_terminate(thread_t);
 +
 +/* DWC3 register map (SM8550 USB3 wrapper at 0x0a600000). */
 +#define USB_BASE      0x0a600000u
