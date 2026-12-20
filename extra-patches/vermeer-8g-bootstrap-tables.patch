@@ -1,0 +1,34 @@
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -116,10 +116,10 @@
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-/* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
+- * The physical and virtual bases may each straddle an extra 1 GiB region.
+- */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
++/* Native 4 KiB: two roots plus up to nine L2 pages per 8 GiB mapping.
++ * Keep four pages of headroom beyond the worst-case 20-page layout.
++ */
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 24)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -640,9 +640,11 @@
+ 
+ 	b Lbootstrap_tables_ready
+ Lbootstrap_tables_exhausted:
+-	// MMU is still off. Stop with the offending cursor/end preserved for
+-	// the early debugger rather than corrupting memory or forging a map.
+-	b Lbootstrap_tables_exhausted
++	// MMU is still off. Mark exhaustion before parking this CPU.
++	K70_MARK x20, 0x00ff0000, 3
++Lk70_exhausted_park:
++	wfe
++	b Lk70_exhausted_park
+ Lbootstrap_tables_ready:
+ 	/* Ensure TTEs are visible */
+ 	K70_PREPARE_DISPLAY
