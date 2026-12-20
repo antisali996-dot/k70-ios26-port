@@ -19,3 +19,4 @@ obs-log-persist.patch
 window-memory-excluded-ranges.patch
 window-outside-memory-adoption.patch
 vermeer-8g-bootstrap-tables.patch
+vermeer-observer-ring-irq.patch

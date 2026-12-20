@@ -62,6 +62,8 @@ jobs:
           git -C UniXNU checkout -q FETCH_HEAD
           test "$(git -C UniXNU rev-parse HEAD)" = "$UNIXNU_PIN" || { echo "UniXNU not at pin"; exit 1; }
           git -C UniXNU submodule update -q --init --recursive --depth 1
+          git -C UniXNU/drivers/RamBlock apply --check "$GITHUB_WORKSPACE/patches/upstream/ramblock-volatile-4g.patch"
+          git -C UniXNU/drivers/RamBlock apply "$GITHUB_WORKSPACE/patches/upstream/ramblock-volatile-4g.patch"
           echo "DarwinBoot: $(git -C UniXNU/drivers/DarwinBoot rev-parse HEAD)"
 
       - name: Use this repository as the board repository

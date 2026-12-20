@@ -1,0 +1,24 @@
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -391,6 +391,21 @@
+   if(isBig){
+     seedIdentity(big,context,[](SHA256_CTX &c){SHA256_Init(&c);},[](SHA256_CTX &c,const void *p,size_t n){SHA256_Update(&c,p,n);},
+                  [](SHA256_CTX &c,uint8_t *out){SHA256_Final(out,&c);},seedHash);
++    // A 4 GiB volatile disk needs at most 8 MiB of page pointers. Transfer
++    // the seed pages without copying them or changing the recorded identity.
++    const unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
++    if (mode == 0 && logical <= 0x100000000ULL) {
++      const uint64_t pageCount = logical / 4096;
++      sparse.pages = static_cast<uint8_t **>(IOMallocZero(pageCount * sizeof(uint8_t *)));
++      if (!sparse.pages) return false;
++      for (uint64_t i = 0; i < big.count; ++i) sparse.pages[big.index[i]] = big.page[i];
++      sparse.resident = big.resident;
++      const uint64_t seedCapacity = big.capacity ? big.capacity : 1;
++      IOFree(big.index, seedCapacity * sizeof(uint64_t));
++      IOFree(big.page, seedCapacity * sizeof(uint8_t *));
++      big = {};
++      isBig = false;
++    }
+     memory=nullptr;
+   }else{
+   if(sparse.pages){

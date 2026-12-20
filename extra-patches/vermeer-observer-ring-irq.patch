@@ -1,0 +1,78 @@
+--- a/pexpert/arm/k70_formal_diag.c
++++ b/pexpert/arm/k70_formal_diag.c
+@@ -64,24 +64,27 @@
+ 
+ /* Dedicated UFS text-ring lock: held only for pure byte stores (no bp_refresh / no
+  * screen work), so ring writes never wait for framebuffer rendering. */
+-static void
++static uint64_t
+ k70_text_lock_take (void)
+ {
++	uint64_t saved_daif;
++	__asm__ volatile ("mrs %0, daif\n\tmsr daifset, #15" : "=r" (saved_daif) :: "memory");
+ 	uint32_t expected = 0;
+-	if (__atomic_compare_exchange_n (&k70_text_lock, &expected, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
++	if (__atomic_compare_exchange_n (&k70_text_lock, &expected, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return saved_daif;
+ 	for (;;) {
+ #if defined(__aarch64__)
+ 		__asm__ volatile ("yield" ::: "memory");
+ #endif
+ 		expected = 0;
+-		if (__atomic_compare_exchange_n (&k70_text_lock, &expected, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+-	}
+-}
+-
+-static void
+-k70_text_lock_give (void)
++		if (__atomic_compare_exchange_n (&k70_text_lock, &expected, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return saved_daif;
++	}
++}
++
++static void
++k70_text_lock_give (uint64_t saved_daif)
+ {
+ 	__atomic_store_n (&k70_text_lock, 0u, __ATOMIC_RELEASE);
++	__asm__ volatile ("msr daif, %0" :: "r" (saved_daif) : "memory");
+ }
+ 
+ /* Caller holds k70_text_lock. Mirrors the console model: newline only ends a non-empty
+@@ -116,11 +119,11 @@
+ {
+ 	uint32_t position;
+ 	if (!(c == 10 || (c >= 0x20 && c <= 0x7e))) return;
+-	k70_text_lock_take ();
++	uint64_t saved_daif = k70_text_lock_take ();
+ 	position = __atomic_load_n (&k70_text_head, __ATOMIC_RELAXED);
+ 	k70_text_emit_locked (&position, c);
+ 	__atomic_store_n (&k70_text_head, position, __ATOMIC_RELEASE);
+-	k70_text_lock_give ();
++	k70_text_lock_give (saved_daif);
+ }
+ 
+ static void
+@@ -129,13 +132,13 @@
+ 	uint32_t position;
+ 	unsigned int index;
+ 	if (s == NULL) return;
+-	k70_text_lock_take ();
++	uint64_t saved_daif = k70_text_lock_take ();
+ 	position = __atomic_load_n (&k70_text_head, __ATOMIC_RELAXED);
+ 	k70_text_emit_locked (&position, 10);
+ 	for (index = 0; index < limit && s[index] != 0; index++) k70_text_emit_locked (&position, s[index]);
+ 	k70_text_emit_locked (&position, 10);
+ 	__atomic_store_n (&k70_text_head, position, __ATOMIC_RELEASE);
+-	k70_text_lock_give ();
++	k70_text_lock_give (saved_daif);
+ }
+ 
+ /* Colours, 0x00RRGGBB. */
+@@ -1043,7 +1046,8 @@
+ k70_auto_reboot (uint32_t reason)
+ {
+ 	__atomic_store_n (&k70_reboot_reason, reason, __ATOMIC_RELEASE);
+-	k70_obs_append ("K70 AUTO-REBOOT");
++	/* A final log record must not take the framebuffer lock. */
++	k70_text_line ("K70 AUTO-REBOOT", BP_MAX_COLS);
+ 	k70_log_write_snapshot (__atomic_load_n (&k70_text_head, __ATOMIC_ACQUIRE), k70_log_panel_sum ());
+ 	IOSleep (200);
+ 	k70_auto_reboot_now ();
