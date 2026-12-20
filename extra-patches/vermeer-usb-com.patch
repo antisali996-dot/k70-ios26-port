@@ -1,0 +1,1850 @@
+--- a/pexpert/arm/k70_formal_diag.c
++++ b/pexpert/arm/k70_formal_diag.c
+@@ -44,6 +44,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include "k70_policy.h"
++#include "k70_com.h"
+ extern void IOSleep(unsigned int);
+ extern int native_ufs_log_panic (void);
+ extern void k70_saved_state_snapshot (uint64_t *out);
+@@ -65,6 +66,20 @@
+ static volatile uint32_t k70_text_head;
+ static volatile uint32_t k70_text_lock;
+ static uint32_t k70_text_col;
++
++/* Independent preallocated USB log ring. Producers store bytes and publish the
++ * monotonic 64-bit total under k70_text_lock (the existing log lock); the USB
++ * worker copies one small chunk under that same lock and releases it before any
++ * controller access. No allocation or second lock is taken on the text path. */
++static char k70_com_ring[K70_COM_RING_SIZE] __attribute__((aligned(64)));
++static uint64_t k70_com_total;
++static uint64_t k70_com_dropped;
++
++static inline void
++k70_com_ring_store_locked (char c)
++{
++	k70_com_ring_store (k70_com_ring, &k70_com_total, c);
++}
+ static volatile uint32_t k70_log_started;
+ static volatile uint32_t k70_pid1_fatal_exit;
+ 
+@@ -103,6 +118,7 @@
+ 		if (k70_text_col == 0u) return;
+ 		at = *position;
+ 		k70_text_ring[at % K70_TEXT_RING] = 10;
++		k70_com_ring_store_locked (10);
+ 		*position = at + 1u;
+ 		k70_text_col = 0u;
+ 		return;
+@@ -111,11 +127,13 @@
+ 	if (k70_text_col >= BP_MAX_COLS) {
+ 		at = *position;
+ 		k70_text_ring[at % K70_TEXT_RING] = 10;
++		k70_com_ring_store_locked (10);
+ 		*position = at + 1u;
+ 		k70_text_col = 0u;
+ 	}
+ 	at = *position;
+ 	k70_text_ring[at % K70_TEXT_RING] = c;
++	k70_com_ring_store_locked (c);
+ 	*position = at + 1u;
+ 	k70_text_col++;
+ }
+@@ -1286,6 +1304,7 @@
+ 		k70_log_put_u64 (header_block, K70_LOG_POLICY_OFFSET + 128u, pprog);
+ 		k70_log_put_u64 (header_block, K70_LOG_POLICY_OFFSET + 136u, psnap);
+ 	}
++	k70_com_record_write (header_block + K70_COM_RECORD_OFFSET, K70_COM_RECORD_LENGTH);
+ 	if (native_ufs_log_write (1, K70_LOG_TEXT_BLOCKS, text_block)) {
+ 		if (native_ufs_log_sync () && native_ufs_log_write (0, 1, header_block) && native_ufs_log_sync ()) {
+ 			k70_log_last_head = head;
+@@ -1402,13 +1421,26 @@
+ {
+ 	uint32_t position = __atomic_load_n (&k70_text_head, __ATOMIC_RELAXED);
+ 	uint32_t index;
+-	for (index = 0; index < length && index < 1000u; index++) {
++	uint32_t copy = length < 1000u ? length : 1000u;
++	for (index = 0; index < copy; index++) {
+ 		k70_text_ring[position % K70_TEXT_RING] = s[index];
+ 		position++;
+ 	}
+ 	k70_text_ring[position % K70_TEXT_RING] = 10;
+ 	position++;
+ 	__atomic_store_n (&k70_text_head, position, __ATOMIC_RELEASE);
++	/* USB copy is best effort and must never wait or reset in fault context. */
++	{
++		uint32_t expected = 0u;
++		if (__atomic_compare_exchange_n (&k70_text_lock, &expected, 1u, 0,
++		    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			for (index = 0; index < copy; index++) k70_com_ring_store_locked (s[index]);
++			k70_com_ring_store_locked (10);
++			__atomic_store_n (&k70_text_lock, 0u, __ATOMIC_RELEASE);
++		} else {
++			__atomic_add_fetch (&k70_com_dropped, (uint64_t)copy + 1u, __ATOMIC_RELAXED);
++		}
++	}
+ }
+ 
+ static void
+@@ -2191,3 +2223,73 @@
+     boot_progress_stage("K70 FORMAL: initialize_screen done, CI2 worker TBD");
+ }
+ 
++
++/* ---- K70 COM bridge APIs (used by pexpert/arm/k70_com.c) ---- */
++uint32_t k70_com_api_boot_mode(void)
++{
++	return __atomic_load_n (&k70_com_boot_mode, __ATOMIC_ACQUIRE);
++}
++
++uint64_t k70_com_api_boot_id(void)
++{
++	return k70_log_boot_id;
++}
++
++uint32_t k70_com_api_policy_mode(void)
++{
++	return k70_policy_state.mode;
++}
++
++uint32_t k70_com_api_reset_enabled(void)
++{
++	return k70_policy_reset_enabled (&k70_policy_state);
++}
++
++uint32_t k70_com_api_reset_calls(void)
++{
++	return __atomic_load_n (&k70_policy_state.reset_calls, __ATOMIC_RELAXED);
++}
++
++uint32_t k70_com_api_config_error(void)
++{
++	return k70_policy_state.config_error;
++}
++
++void k70_com_ring_stats(uint64_t *total_out, uint64_t *oldest_out,
++    uint64_t *dropped_out, uint64_t *overwritten_out)
++{
++	uint64_t total = __atomic_load_n (&k70_com_total, __ATOMIC_ACQUIRE);
++	uint64_t oldest = total > K70_COM_RING_SIZE ? total - K70_COM_RING_SIZE : 0u;
++	if (total_out) *total_out = total;
++	if (oldest_out) *oldest_out = oldest;
++	if (dropped_out) *dropped_out = __atomic_load_n (&k70_com_dropped, __ATOMIC_RELAXED);
++	if (overwritten_out) *overwritten_out = total > K70_COM_RING_SIZE ? total - K70_COM_RING_SIZE : 0u;
++}
++
++unsigned k70_com_ring_read(uint64_t start, char *out, unsigned max,
++    uint64_t *total_out, uint64_t *oldest_out, uint64_t *lost_out)
++{
++	uint64_t saved_daif = k70_text_lock_take ();
++	uint64_t total = __atomic_load_n (&k70_com_total, __ATOMIC_ACQUIRE);
++	uint64_t oldest = total > K70_COM_RING_SIZE ? total - K70_COM_RING_SIZE : 0u;
++	uint64_t lost = 0u;
++	uint64_t pos = start;
++	unsigned n;
++	if (pos < oldest) {
++		lost = oldest - pos;
++		pos = oldest;
++	}
++	if (pos > total) pos = total;
++	{
++		uint64_t avail = total - pos;
++		n = avail < max ? (unsigned)avail : max;
++	}
++	for (unsigned i = 0; i < n; i++) {
++		out[i] = k70_com_ring[(pos + i) & K70_COM_RING_MASK];
++	}
++	if (total_out) *total_out = total;
++	if (oldest_out) *oldest_out = oldest;
++	if (lost_out) *lost_out = lost;
++	k70_text_lock_give (saved_daif);
++	return n;
++}
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1326,6 +1326,15 @@
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++#if defined(__arm64__)
++	{
++		/* K70 opt-in CDC ACM log transport; returns immediately unless vermeer_usb=1.
++		 * Failure is contained inside the transport and never gates load_init_program. */
++		extern void k70_usb_com_start(void);
++		k70_usb_com_start();
++	}
++#endif
++
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
+--- a/pexpert/conf/files.arm64
++++ b/pexpert/conf/files.arm64
+@@ -4,6 +4,7 @@
+ pexpert/arm/pe_identify_machine.c      standard
+ pexpert/arm/pe_init.c                  standard
+ pexpert/arm/pe_kprintf.c               standard
++pexpert/arm/k70_com.c                  standard
+ pexpert/arm/pe_serial.c                standard
+ 
+ pexpert/arm/hwtrace/hwtrace.c         standard
+diff --git a/pexpert/arm/k70_com.h b/pexpert/arm/k70_com.h
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/pexpert/arm/k70_com.h
+@@ -0,0 +1,371 @@
++/* K70 USB CDC ACM diagnostics: pure protocol, guard and parser predicates.
++ * Independent implementation from the published protocol/behavior notes; the
++ * upstream lab tree has no explicit redistribution license, so this file and
++ * k70_com.c are our own code and are covered by the repository patch series.
++ */
++#ifndef K70_COM_H
++#define K70_COM_H
++
++#include <stdint.h>
++
++#define K70_COM_RING_SIZE        (1u << 20)
++#define K70_COM_RING_MASK        (K70_COM_RING_SIZE - 1u)
++#define K70_COM_DMA_SIZE          0x4000u
++#define K70_COM_DMA_ALIGN         0x4000u
++#define K70_COM_EVENT_OFFSET      0x0000u
++#define K70_COM_EVENT_SIZE        0x1000u
++#define K70_COM_TRB_BASE          0x1000u
++#define K70_COM_TRB_STRIDE        0x0040u
++#define K70_COM_SETUP_OFFSET      0x1200u
++#define K70_COM_DATA_OFFSET       0x1300u
++#define K70_COM_NOTIFY_OFFSET     0x1500u
++#define K70_COM_RX_OFFSET         0x1800u
++#define K70_COM_RX_SIZE           512u
++#define K70_COM_TX_OFFSET         0x2000u
++#define K70_COM_TX_SIZE           2048u
++#define K70_COM_CMD_MAX           63u
++#define K70_COM_CTRL_QUEUE_SIZE   4096u
++
++/* Block0 extension record, placed after K7DM (736+144=880), no overlap. */
++#define K70_COM_RECORD_OFFSET     880u
++#define K70_COM_RECORD_MAGIC      0x4355374bu /* "K7UC" */
++#define K70_COM_RECORD_VERSION    1u
++#define K70_COM_RECORD_LENGTH     128u
++
++/* Hardware/DMA limits (upstream lab restriction, intersected with K70 8 GiB span). */
++#define K70_COM_DMA_WINDOW_LO     0x8c0000000ULL
++#define K70_COM_DMA_WINDOW_HI     0x940000000ULL
++#define K70_COM_SID40             0x40u
++
++/* Stage values are shared with host status/records. */
++enum k70_com_stage {
++    K70_COM_STAGE_OFF = 0,
++    K70_COM_STAGE_POWER_UNAVAILABLE = 1,
++    K70_COM_STAGE_OWNER_BUSY = 2,
++    K70_COM_STAGE_MAP_REFUSED = 3,
++    K70_COM_STAGE_DMA_REFUSED = 4,
++    K70_COM_STAGE_EP0_READY = 5,
++    K70_COM_STAGE_CONFIGURED = 6,
++    K70_COM_STAGE_DTR_OPEN = 7,
++    K70_COM_STAGE_LIVE = 8,
++    K70_COM_STAGE_STOPPED = 9
++};
++
++enum k70_com_fail {
++    K70_COM_FAIL_NONE = 0,
++    K70_COM_FAIL_CONFIG_INVALID = 1,
++    K70_COM_FAIL_GCC_MAP = 2,
++    K70_COM_FAIL_POWER = 3,
++    K70_COM_FAIL_CTRL_MAP = 4,
++    K70_COM_FAIL_SMMU_MAP = 5,
++    K70_COM_FAIL_CONTROLLER_ID = 6,
++    K70_COM_FAIL_OWNER_ACTIVE = 7,
++    K70_COM_FAIL_SMMU_LAYOUT = 8,
++    K70_COM_FAIL_SMMU_STREAM = 9,
++    K70_COM_FAIL_SMMU_ROUTE = 10,
++    K70_COM_FAIL_DMA_ALLOC = 11,
++    K70_COM_FAIL_DMA_CACHE_LINE = 12,
++    K70_COM_FAIL_DMA_RANGE = 13,
++    K70_COM_FAIL_CONTROLLER_HALT = 14,
++    K70_COM_FAIL_CONTROLLER_RESET = 15,
++    K70_COM_FAIL_EVENT_READBACK = 16,
++    K70_COM_FAIL_EP_CONFIG = 17,
++    K70_COM_FAIL_CONTROLLER_RUN = 18,
++    K70_COM_FAIL_THREAD = 19,
++    K70_COM_FAIL_TRANSFER = 20,
++    K70_COM_FAIL_EVENT_RING = 21,
++    K70_COM_FAIL_CONTROL_ORDER = 22,
++    K70_COM_FAIL_BUS_ERROR = 23,
++    K70_COM_FAIL_BUS_RESET = 24,
++    K70_COM_FAIL_OVERRUN = 25
++};
++
++static inline const char *
++k70_com_stage_name(uint32_t stage)
++{
++    switch (stage) {
++    case K70_COM_STAGE_OFF: return "OFF";
++    case K70_COM_STAGE_POWER_UNAVAILABLE: return "POWER_UNAVAILABLE";
++    case K70_COM_STAGE_OWNER_BUSY: return "OWNER_BUSY";
++    case K70_COM_STAGE_MAP_REFUSED: return "MAP_REFUSED";
++    case K70_COM_STAGE_DMA_REFUSED: return "DMA_REFUSED";
++    case K70_COM_STAGE_EP0_READY: return "EP0_READY";
++    case K70_COM_STAGE_CONFIGURED: return "CONFIGURED";
++    case K70_COM_STAGE_DTR_OPEN: return "DTR_OPEN";
++    case K70_COM_STAGE_LIVE: return "LIVE";
++    case K70_COM_STAGE_STOPPED: return "STOPPED";
++    default: return "UNKNOWN";
++    }
++}
++
++/* Standard CDC ACM device/configuration report. Identity is synthetic only. */
++static const uint8_t k70_com_device_desc[18] = {
++    18, 1, 0, 2, 2, 2, 1, 64,
++    0x09, 0x12, 1, 0, 0, 4, 1, 2, 3, 1
++};
++static const uint8_t k70_com_config_desc[67] = {
++    9, 2, 67, 0, 2, 1, 0, 0x80, 250,
++    9, 4, 0, 0, 1, 2, 2, 1, 0,
++    5, 0x24, 0, 0x10, 1,
++    5, 0x24, 1, 0, 1,
++    4, 0x24, 2, 2,
++    5, 0x24, 6, 0, 1,
++    7, 5, 0x82, 3, 16, 0, 9,
++    9, 4, 1, 0, 2, 0x0a, 0, 0, 0,
++    7, 5, 0x01, 2, 0, 2, 0,
++    7, 5, 0x81, 2, 0, 2, 0
++};
++static const uint8_t k70_com_qualifier_desc[10] = {
++    10, 6, 0, 2, 2, 2, 1, 64, 1, 0
++};
++
++enum k70_com_req_kind {
++    K70_COM_REQ_BAD = 0,
++    K70_COM_REQ_DESC,
++    K70_COM_REQ_ADDRESS,
++    K70_COM_REQ_CONFIG,
++    K70_COM_REQ_GET_CONFIG,
++    K70_COM_REQ_STATUS,
++    K70_COM_REQ_INTERFACE,
++    K70_COM_REQ_GET_INTERFACE,
++    K70_COM_REQ_SET_LINE,
++    K70_COM_REQ_GET_LINE,
++    K70_COM_REQ_CONTROL,
++    K70_COM_REQ_BREAK,
++    K70_COM_REQ_CLEAR_HALT
++};
++
++static inline uint32_t
++k70_com_request(uint8_t type, uint8_t req, uint16_t value, uint16_t index, uint16_t len)
++{
++    if (type == 0x80 && req == 6 && ((value >> 8) >= 1 && (value >> 8) <= 7)) return K70_COM_REQ_DESC;
++    if (type == 0x00 && req == 5 && index == 0 && len == 0 && value < 128) return K70_COM_REQ_ADDRESS;
++    if (type == 0x00 && req == 9 && index == 0 && len == 0 && value <= 1) return K70_COM_REQ_CONFIG;
++    if (type == 0x80 && req == 8 && value == 0 && index == 0 && len == 1) return K70_COM_REQ_GET_CONFIG;
++    if ((type == 0x80 || type == 0x81 || type == 0x82) && req == 0 && value == 0 && len == 2) return K70_COM_REQ_STATUS;
++    if (type == 0x01 && req == 11 && index <= 1 && value == 0 && len == 0) return K70_COM_REQ_INTERFACE;
++    if (type == 0x81 && req == 10 && index <= 1 && value == 0 && len == 1) return K70_COM_REQ_GET_INTERFACE;
++    if (type == 0x21 && req == 0x20 && index == 0 && value == 0 && len == 7) return K70_COM_REQ_SET_LINE;
++    if (type == 0xA1 && req == 0x21 && index == 0 && value == 0 && len == 7) return K70_COM_REQ_GET_LINE;
++    if (type == 0x21 && req == 0x22 && index == 0 && len == 0 && (value & ~3u) == 0) return K70_COM_REQ_CONTROL;
++    if (type == 0x21 && req == 0x23 && index == 0 && len == 0) return K70_COM_REQ_BREAK;
++    if (type == 0x02 && req == 1 && value == 0 && len == 0 &&
++        (index == 1 || index == 0x81 || index == 0x82)) return K70_COM_REQ_CLEAR_HALT;
++    return K70_COM_REQ_BAD;
++}
++
++static inline int
++k70_com_dma_allowed(uint64_t pa, unsigned size, unsigned bits)
++{
++    if (size != K70_COM_DMA_SIZE || (pa & (K70_COM_DMA_ALIGN - 1u)) != 0u ||
++        pa < K70_COM_DMA_WINDOW_LO || pa >= K70_COM_DMA_WINDOW_HI ||
++        size > K70_COM_DMA_WINDOW_HI - pa || bits < 36u || bits > 64u) {
++        return 0;
++    }
++    return bits == 64u || pa + size - 1u < (1ULL << bits);
++}
++
++static inline int
++k70_com_stream_covers(uint32_t smr, uint32_t sid)
++{
++    uint32_t mask = (smr >> 16) & 0x7fffu;
++    return ((smr & 0x80000000u) != 0u) && (((smr ^ sid) & ~mask & 0xffffu) == 0u);
++}
++
++static inline int
++k70_com_stream_exact(uint32_t smr, uint32_t sid)
++{
++    return ((smr & 0x80000000u) != 0u) && ((smr & 0xffffu) == sid) &&
++           (((smr >> 16) & 0x7fffu) == 0u);
++}
++
++static inline int
++k70_com_route_identity(uint32_t s2cr, uint32_t cbar, uint32_t sctlr)
++{
++    unsigned type = (s2cr >> 16) & 3u;
++    return type == 1u || (type == 0u && ((cbar >> 16) & 3u) == 1u && (sctlr & 1u) == 0u);
++}
++
++static inline int
++k70_com_gcc_ready(uint32_t power, uint32_t master, uint32_t cfg, uint32_t aggre)
++{
++    return (power & (1u << 31)) != 0u && ((master | cfg | aggre) & (1u << 31)) == 0u;
++}
++
++static inline int
++k70_com_cache_line_from_ctr(uint64_t ctr)
++{
++    unsigned code = (unsigned)((ctr >> 16) & 0xfu);
++    unsigned bytes = 4u << code;
++    if (bytes == 0u || bytes > 64u || (bytes & (bytes - 1u)) != 0u) return 0;
++    return (int)bytes;
++}
++
++/* Strict line parser: complete printable ASCII line, CR/LF terminates, overlong
++ * line reports error once and recovers after the newline. */
++struct k70_com_line {
++    char buf[64];
++    uint32_t len;
++    uint32_t overflow;
++};
++
++static inline void
++k70_com_line_reset(struct k70_com_line *line)
++{
++    line->len = 0u;
++    line->overflow = 0u;
++    line->buf[0] = 0;
++}
++
++/* Returns 0 none, 1 complete line in buf, 2 overlong line error. */
++static inline uint32_t
++k70_com_line_feed(struct k70_com_line *line, char c)
++{
++    if (c == '\r' || c == '\n') {
++        if (line->overflow) {
++            k70_com_line_reset(line);
++            return 2u;
++        }
++        if (line->len == 0u) return 0u;
++        line->buf[line->len] = 0;
++        return 1u;
++    }
++    if (c >= 32 && c <= 126) {
++        if (line->len < K70_COM_CMD_MAX) line->buf[line->len++] = c;
++        else line->overflow = 1u;
++    }
++    return 0u;
++}
++
++enum k70_com_command {
++    K70_COM_CMD_NONE = 0,
++    K70_COM_CMD_HELP,
++    K70_COM_CMD_PING,
++    K70_COM_CMD_STATUS,
++    K70_COM_CMD_REPLAY,
++    K70_COM_CMD_UNKNOWN
++};
++
++static inline uint32_t
++k70_com_str_eq(const char *a, const char *b)
++{
++    if (a == 0 || b == 0) return 0u;
++    while (*a != 0 && *b != 0) {
++        if (*a++ != *b++) return 0u;
++    }
++    return *a == 0 && *b == 0;
++}
++
++static inline uint32_t
++k70_com_command_id(const char *line)
++{
++    if (line == 0) return K70_COM_CMD_NONE;
++    if (k70_com_str_eq(line, "help")) return K70_COM_CMD_HELP;
++    if (k70_com_str_eq(line, "ping")) return K70_COM_CMD_PING;
++    if (k70_com_str_eq(line, "status")) return K70_COM_CMD_STATUS;
++    if (k70_com_str_eq(line, "replay")) return K70_COM_CMD_REPLAY;
++    return K70_COM_CMD_UNKNOWN;
++}
++
++/* Pure ring range calculation. The caller supplies the producer total and lock;
++ * writes publish total only after the byte is stored. */
++static inline void
++k70_com_ring_store(char *ring, uint64_t *total, char c)
++{
++    uint64_t t = *total;
++    ring[t & K70_COM_RING_MASK] = c;
++    __atomic_store_n(total, t + 1u, __ATOMIC_RELEASE);
++}
++
++static inline void
++k70_com_ring_store_bytes(char *ring, uint64_t *total, const char *data, uint32_t len)
++{
++    for (uint32_t i = 0; i < len; i++) {
++        k70_com_ring_store(ring, total, data[i]);
++    }
++}
++
++/* Compute copy bounds without advancing any cursor. lost reports bytes already
++ * overwritten before start. */
++static inline uint32_t
++k70_com_ring_plan(uint64_t total, uint64_t start, uint32_t max,
++    uint64_t *oldest, uint64_t *lost)
++{
++    *oldest = total > K70_COM_RING_SIZE ? total - K70_COM_RING_SIZE : 0u;
++    *lost = 0u;
++    if (start < *oldest) {
++        *lost = *oldest - start;
++        start = *oldest;
++    }
++    if (start > total) start = total;
++    uint64_t avail = total - start;
++    return avail < max ? (uint32_t)avail : max;
++}
++
++static inline uint32_t
++k70_com_ring_copy(const char *ring, uint64_t total, uint64_t start,
++    char *out, uint32_t max, uint64_t *oldest, uint64_t *lost)
++{
++    *oldest = total > K70_COM_RING_SIZE ? total - K70_COM_RING_SIZE : 0u;
++    *lost = 0u;
++    if (start < *oldest) {
++        *lost = *oldest - start;
++        start = *oldest;
++    }
++    if (start > total) start = total;
++    uint64_t avail = total - start;
++    uint32_t n = avail < max ? (uint32_t)avail : max;
++    for (uint32_t i = 0; i < n; i++) {
++        out[i] = ring[(start + i) & K70_COM_RING_MASK];
++    }
++    return n;
++}
++
++/* Record field offsets (little-endian 32-bit words in block0). */
++#define K70_COM_REC_MAGIC          0u
++#define K70_COM_REC_VERSION        4u
++#define K70_COM_REC_LENGTH         8u
++#define K70_COM_REC_STAGE          12u
++#define K70_COM_REC_FAIL           16u
++#define K70_COM_REC_REQUESTED      20u
++#define K70_COM_REC_POLICY_MODE    24u
++#define K70_COM_REC_RESET_ENABLED  28u
++#define K70_COM_REC_RESET_CALLS    32u
++#define K70_COM_REC_CONFIGURED     36u
++#define K70_COM_REC_DTR            40u
++#define K70_COM_REC_FAILED         44u
++#define K70_COM_REC_EVENTS         48u
++#define K70_COM_REC_SETUPS         52u
++#define K70_COM_REC_TX_BYTES       56u
++#define K70_COM_REC_RX_BYTES       60u
++#define K70_COM_REC_RING_TOTAL_LO  64u
++#define K70_COM_REC_RING_TOTAL_HI  68u
++#define K70_COM_REC_RING_OLDEST_LO 72u
++#define K70_COM_REC_RING_OLDEST_HI 76u
++#define K70_COM_REC_DROPPED_LO     80u
++#define K70_COM_REC_DROPPED_HI     84u
++#define K70_COM_REC_OVERWRITE_LO   88u
++#define K70_COM_REC_OVERWRITE_HI   92u
++#define K70_COM_REC_LIVE_PHASE     96u
++#define K70_COM_REC_REPLAY_ACTIVE  100u
++#define K70_COM_REC_LAST_ERROR     104u
++#define K70_COM_REC_LAST_FAIL      108u
++#define K70_COM_REC_CTRL_DROPPED   112u
++
++/* APIs implemented by k70_formal_diag.c (same kernel image). */
++uint32_t k70_com_api_boot_mode(void);
++uint64_t k70_com_api_boot_id(void);
++uint32_t k70_com_api_policy_mode(void);
++uint32_t k70_com_api_reset_enabled(void);
++uint32_t k70_com_api_reset_calls(void);
++uint32_t k70_com_api_config_error(void);
++unsigned k70_com_ring_read(uint64_t start, char *out, unsigned max,
++    uint64_t *total, uint64_t *oldest, uint64_t *lost);
++void k70_com_ring_stats(uint64_t *total, uint64_t *oldest,
++    uint64_t *dropped, uint64_t *overwritten);
++
++/* Implemented by k70_com.c. */
++void k70_usb_com_start(void);
++void k70_com_record_write(void *dst, uint32_t length);
++
++#endif
+diff --git a/pexpert/arm/k70_com.c b/pexpert/arm/k70_com.c
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/pexpert/arm/k70_com.c
+@@ -0,0 +1,1276 @@
++/* K70 USB CDC ACM log transport (S2/S3).
++ * Clean-room implementation from the behavior and hardware notes in the K70
++ * COM plan; no upstream lab source is included. Opt-in boot arg:
++ * vermeer_usb=1. USB is independent from the SAFE no-reset policy.
++ */
++#include <stdint.h>
++#include <stddef.h>
++#include <sys/types.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <mach/clock_types.h>
++#include <machine/machine_routines.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
++#include <mach/vm_param.h>
++#include <mach/vm_statistics.h>
++#include <arm/caches_internal.h>
++#include <pexpert/pexpert.h>
++#include "k70_com.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
++extern void IOSleep(unsigned int);
++
++/* DWC3 register map (SM8550 USB3 wrapper at 0x0a600000). */
++#define USB_BASE      0x0a600000u
++#define GCC_BASE      0x00139000u
++#define SMMU_BASE     0x15000000u
++#define QSCRATCH_BASE 0x0a6f8800u
++#define USB_WINDOW    0xe000u
++#define SMMU_WINDOW   0xd0000u
++
++#define GCTL          0xc110u
++#define GEVNTADRLO    0xc400u
++#define GEVNTADRHI    0xc404u
++#define GEVNTSIZ      0xc408u
++#define GEVNTCOUNT    0xc40cu
++#define DCFG          0xc700u
++#define DCTL          0xc704u
++#define DEVTEN        0xc708u
++#define DSTS          0xc70cu
++#define DALEPENA      0xc720u
++#define EPBASE(n)     (0xc800u + 16u * (uint32_t)(n))
++
++#define DWC_RUN           (1u << 31)
++#define DWC_RESET         (1u << 30)
++#define DWC_HALTED        (1u << 22)
++#define DWC_ACTIVE        (1u << 10)
++#define DWC_FORCE_REMOVE  (1u << 11)
++#define EP_SET_CONFIG     1u
++#define EP_SET_RESOURCE   2u
++#define EP_STALL          4u
++#define EP_CLEAR_STALL    5u
++#define EP_START          6u
++#define EP_END            8u
++#define EP_START_CONFIG   9u
++
++#define TRB_NORMAL  (1u << 4)
++#define TRB_SETUP   (2u << 4)
++#define TRB_STATUS2 (3u << 4)
++#define TRB_STATUS3 (4u << 4)
++#define TRB_DATA    (5u << 4)
++#define TRB_HWO     1u
++#define TRB_FLAGS   (TRB_HWO | 2u | (1u << 10) | (1u << 11))
++
++#define POLL_MS       500u
++#define EP_CMD_POLLS  1000u
++#define EVENT_BUDGET  64u
++
++enum { TX_NONE = 0, TX_CTRL, TX_LIVE, TX_REPLAY };
++enum { PHASE_SETUP = 0, PHASE_DATA, PHASE_WAIT2, PHASE_WAIT3, PHASE_STATUS };
++enum { STREAM_NONE = 0, STREAM_HISTORY, STREAM_LIVE };
++
++static const uint32_t trb_offset[6] = {
++    K70_COM_TRB_BASE + 0u * K70_COM_TRB_STRIDE,
++    K70_COM_TRB_BASE + 1u * K70_COM_TRB_STRIDE,
++    K70_COM_TRB_BASE + 2u * K70_COM_TRB_STRIDE,
++    K70_COM_TRB_BASE + 3u * K70_COM_TRB_STRIDE,
++    K70_COM_TRB_BASE + 4u * K70_COM_TRB_STRIDE,
++    K70_COM_TRB_BASE + 5u * K70_COM_TRB_STRIDE
++};
++
++static const char *const usb_strings[] = {
++    NULL, "K70 Lab", "K70 USB Debug", "K70DBG004"
++};
++
++struct k70_com_state {
++    uint32_t attempted;
++    volatile uint32_t stage;
++    volatile uint32_t fail_code;
++    volatile uint32_t fail_stage;
++    volatile uint32_t requested;
++    volatile uint32_t controller_touched;
++    volatile uint32_t failed;
++    volatile uint32_t configured;
++    volatile uint32_t endpoints_ready;
++    volatile uint32_t dtr;
++    volatile uint32_t notify;
++    volatile uint32_t live_phase;
++    volatile uint32_t replay_active;
++    volatile uint32_t restart_live;
++
++    vm_offset_t gcc_va, usb_va, smmu_va, qs_va, dma_va;
++    uint64_t dma_pa;
++    uint32_t awidth, cache_line, mps;
++    uint32_t gcc_power, gcc_master, gcc_cfg, gcc_aggre;
++    uint32_t snps_id, hwparams0, gctl;
++    uint32_t smmu_id0, smmu_id1, smmu_cr0, smmu_id2;
++    uint32_t smmu_exact, smmu_broad, smmu_smr, smmu_route, smmu_cbar, smmu_sctlr;
++    uint32_t dctl_before, dsts_before, deven_before;
++    uint32_t hs_override_orig, ss_override_orig;
++    uint32_t override_applied;
++
++    volatile uint32_t events;
++    volatile uint32_t setups;
++    volatile uint64_t tx_bytes;
++    volatile uint64_t rx_bytes;
++    volatile uint32_t ctrl_dropped;
++
++    uint32_t busy[6];
++    uint32_t resource[6];
++    uint32_t requested_len[6];
++    uint32_t event_pos;
++    uint32_t phase;
++    uint32_t data_in;
++    uint32_t set_line;
++    uint8_t coding[7];
++
++    struct k70_com_line line;
++
++    char ctrl[K70_COM_CTRL_QUEUE_SIZE];
++    uint32_t ctrl_head;
++    uint32_t ctrl_tail;
++
++    uint64_t live_cursor;
++    uint64_t hist_end;
++    uint64_t pending_start;
++    uint32_t pending_len;
++    uint32_t pending_kind;
++    uint64_t replay_cursor64;
++    uint64_t replay_end64;
++
++    int sleep_channel;
++};
++
++static struct k70_com_state c;
++
++/* Compile-time checks for DMA layout and record size. */
++_Static_assert(K70_COM_RECORD_OFFSET + K70_COM_RECORD_LENGTH <= 4096u, "K7UC in block0");
++_Static_assert(K70_COM_RECORD_LENGTH == 128u, "K7UC record size");
++_Static_assert(K70_COM_EVENT_OFFSET + K70_COM_EVENT_SIZE <= K70_COM_TRB_BASE, "event/TRB overlap");
++_Static_assert(K70_COM_TRB_BASE + 6u * K70_COM_TRB_STRIDE <= K70_COM_SETUP_OFFSET, "TRB/setup overlap");
++_Static_assert(K70_COM_SETUP_OFFSET + 64u <= K70_COM_DATA_OFFSET, "setup/data overlap");
++_Static_assert(K70_COM_DATA_OFFSET + 512u <= K70_COM_NOTIFY_OFFSET, "data/notify overlap");
++_Static_assert(K70_COM_NOTIFY_OFFSET + 64u <= K70_COM_RX_OFFSET, "notify/RX overlap");
++_Static_assert(K70_COM_RX_OFFSET + K70_COM_RX_SIZE <= K70_COM_TX_OFFSET, "RX/TX overlap");
++_Static_assert(K70_COM_TX_OFFSET + K70_COM_TX_SIZE <= K70_COM_DMA_SIZE, "TX/DMA end overlap");
++_Static_assert((K70_COM_TRB_BASE & 63u) == 0u && (K70_COM_SETUP_OFFSET & 63u) == 0u &&
++               (K70_COM_DATA_OFFSET & 63u) == 0u && (K70_COM_NOTIFY_OFFSET & 63u) == 0u &&
++               (K70_COM_RX_OFFSET & 63u) == 0u && (K70_COM_TX_OFFSET & 63u) == 0u,
++               "DMA slots must start on a 64-byte line");
++
++static uint32_t
++com_rd32(vm_offset_t base, uint32_t off)
++{
++    uint32_t v = *(volatile uint32_t *)(base + off);
++    __asm__ volatile ("dmb oshld" ::: "memory");
++    return v;
++}
++
++static void
++com_wr32(vm_offset_t base, uint32_t off, uint32_t v)
++{
++    *(volatile uint32_t *)(base + off) = v;
++    __asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static uint32_t c_rd(uint32_t off) { return com_rd32(c.usb_va, off); }
++static void c_wr(uint32_t off, uint32_t v) { com_wr32(c.usb_va, off, v); }
++
++static void
++com_sync_dma(uint32_t off, uint32_t size)
++{
++    if (size != 0u) {
++        flush_dcache64((addr64_t)(c.dma_pa + off), size, TRUE);
++    }
++    __asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++com_set_stage(uint32_t stage)
++{
++    __atomic_store_n (&c.stage, stage, __ATOMIC_RELEASE);
++}
++
++static void
++com_fail_at(uint32_t code, uint32_t stage)
++{
++    if (__atomic_load_n (&c.failed, __ATOMIC_ACQUIRE) == 0u) {
++        __atomic_store_n (&c.fail_code, code, __ATOMIC_RELEASE);
++        __atomic_store_n (&c.fail_stage, stage, __ATOMIC_RELEASE);
++        __atomic_store_n (&c.failed, 1u, __ATOMIC_RELEASE);
++        com_set_stage (stage);
++    }
++}
++
++static void
++com_fail(uint32_t code)
++{
++    com_fail_at (code, K70_COM_STAGE_STOPPED);
++}
++
++static void
++com_put_str(char *dst, uint32_t *at, uint32_t cap, const char *s)
++{
++    if (s == NULL) return;
++    while (*s != 0 && *at + 1u < cap) dst[(*at)++] = *s++;
++    if (*at < cap) dst[*at] = 0;
++}
++
++static void
++com_put_dec(char *dst, uint32_t *at, uint32_t cap, uint64_t v)
++{
++    char tmp[24];
++    uint32_t n = 0;
++    if (v == 0u) tmp[n++] = '0';
++    while (v != 0u && n < sizeof tmp) {
++        tmp[n++] = (char)('0' + (v % 10u));
++        v /= 10u;
++    }
++    while (n > 0u && *at + 1u < cap) dst[(*at)++] = tmp[--n];
++    if (*at < cap) dst[*at] = 0;
++}
++
++static void
++com_put_hex(char *dst, uint32_t *at, uint32_t cap, uint64_t v, uint32_t digits)
++{
++    static const char hx[] = "0123456789abcdef";
++    for (uint32_t i = 0; i < digits && *at + 1u < cap; i++) {
++        dst[(*at)++] = hx[(v >> ((digits - 1u - i) * 4u)) & 0xfu];
++    }
++    if (*at < cap) dst[*at] = 0;
++}
++
++static const char *
++com_policy_name(uint32_t mode)
++{
++    switch (mode) {
++    case 0: return "legacy_reset_test";
++    case 1: return "d_observe";
++    case 2: return "config_error";
++    case 3: return "safe_no_reset";
++    default: return "unknown";
++    }
++}
++
++/* ----------------------------- CDC control queue -------------------------- */
++
++static uint32_t
++ctrl_used(void)
++{
++    return (c.ctrl_tail + K70_COM_CTRL_QUEUE_SIZE - c.ctrl_head) % K70_COM_CTRL_QUEUE_SIZE;
++}
++
++static void
++ctrl_push(const char *s, uint32_t len)
++{
++    for (uint32_t i = 0; i < len; i++) {
++        uint32_t next = (c.ctrl_tail + 1u) % K70_COM_CTRL_QUEUE_SIZE;
++        if (next == c.ctrl_head) {
++            __atomic_add_fetch (&c.ctrl_dropped, 1u, __ATOMIC_RELAXED);
++            continue;
++        }
++        c.ctrl[next == 0u ? K70_COM_CTRL_QUEUE_SIZE - 1u : next - 1u] = s[i];
++        c.ctrl_tail = next;
++    }
++}
++
++static void
++ctrl_push_str(const char *s)
++{
++    uint32_t n = 0;
++    if (s == NULL) return;
++    while (s[n] != 0) n++;
++    ctrl_push(s, n);
++}
++
++static void
++ctrl_begin(char *buf, uint32_t *at, uint32_t cap)
++{
++    *at = 0;
++    com_put_str(buf, at, cap, "K70COM/1 ");
++}
++
++static void
++ctrl_commit(char *buf, uint32_t at)
++{
++    ctrl_push(buf, at);
++}
++
++/* ------------------------------- USB text queue --------------------------- */
++
++static void
++com_marker_event(const char *name, uint64_t a, uint64_t b, const char *extra_name, uint64_t extra)
++{
++    char line[192];
++    uint32_t at = 0;
++    ctrl_begin(line, &at, sizeof line);
++    com_put_str(line, &at, sizeof line, "EVENT ");
++    com_put_str(line, &at, sizeof line, name);
++    com_put_str(line, &at, sizeof line, " a=");
++    com_put_dec(line, &at, sizeof line, a);
++    com_put_str(line, &at, sizeof line, " b=");
++    com_put_dec(line, &at, sizeof line, b);
++    if (extra_name != NULL) {
++        com_put_str(line, &at, sizeof line, " ");
++        com_put_str(line, &at, sizeof line, extra_name);
++        com_put_str(line, &at, sizeof line, "=");
++        com_put_dec(line, &at, sizeof line, extra);
++    }
++    com_put_str(line, &at, sizeof line, "\r\n");
++    ctrl_commit(line, at);
++}
++
++static void
++com_queue_status(void)
++{
++    char line[512];
++    uint32_t at = 0;
++    uint64_t total = 0, oldest = 0, dropped = 0, overwritten = 0;
++    k70_com_ring_stats (&total, &oldest, &dropped, &overwritten);
++    uint32_t policy = k70_com_api_policy_mode();
++    uint32_t reset_en = k70_com_api_reset_enabled();
++    uint32_t reset_calls = k70_com_api_reset_calls();
++    ctrl_begin(line, &at, sizeof line);
++    com_put_str(line, &at, sizeof line, "STATUS tag=K70COM-1 boot=0x");
++    com_put_hex(line, &at, sizeof line, k70_com_api_boot_id(), 16);
++    com_put_str(line, &at, sizeof line, " policy=");
++    com_put_str(line, &at, sizeof line, com_policy_name(policy));
++    com_put_str(line, &at, sizeof line, " config_error=");
++    com_put_dec(line, &at, sizeof line, k70_com_api_config_error());
++    com_put_str(line, &at, sizeof line, " reset_enabled=");
++    com_put_dec(line, &at, sizeof line, reset_en);
++    com_put_str(line, &at, sizeof line, " reset_calls=");
++    com_put_dec(line, &at, sizeof line, reset_calls);
++    com_put_str(line, &at, sizeof line, " stage=");
++    com_put_str(line, &at, sizeof line, k70_com_stage_name(__atomic_load_n(&c.stage, __ATOMIC_ACQUIRE)));
++    com_put_str(line, &at, sizeof line, " fail=");
++    com_put_dec(line, &at, sizeof line, __atomic_load_n(&c.fail_code, __ATOMIC_ACQUIRE));
++    com_put_str(line, &at, sizeof line, " requested=");
++    com_put_dec(line, &at, sizeof line, c.requested);
++    com_put_str(line, &at, sizeof line, " configured=");
++    com_put_dec(line, &at, sizeof line, c.configured);
++    com_put_str(line, &at, sizeof line, " dtr=");
++    com_put_dec(line, &at, sizeof line, c.dtr);
++    com_put_str(line, &at, sizeof line, " events=");
++    com_put_dec(line, &at, sizeof line, c.events);
++    com_put_str(line, &at, sizeof line, " setups=");
++    com_put_dec(line, &at, sizeof line, c.setups);
++    com_put_str(line, &at, sizeof line, " tx=");
++    com_put_dec(line, &at, sizeof line, c.tx_bytes);
++    com_put_str(line, &at, sizeof line, " rx=");
++    com_put_dec(line, &at, sizeof line, c.rx_bytes);
++    com_put_str(line, &at, sizeof line, " ring_total=");
++    com_put_dec(line, &at, sizeof line, total);
++    com_put_str(line, &at, sizeof line, " ring_size=");
++    com_put_dec(line, &at, sizeof line, K70_COM_RING_SIZE);
++    com_put_str(line, &at, sizeof line, " oldest=");
++    com_put_dec(line, &at, sizeof line, oldest);
++    com_put_str(line, &at, sizeof line, " dropped=");
++    com_put_dec(line, &at, sizeof line, dropped);
++    com_put_str(line, &at, sizeof line, " overwritten=");
++    com_put_dec(line, &at, sizeof line, overwritten);
++    com_put_str(line, &at, sizeof line, " ctrl_drop=");
++    com_put_dec(line, &at, sizeof line, c.ctrl_dropped);
++    com_put_str(line, &at, sizeof line, " replay=");
++    com_put_dec(line, &at, sizeof line, c.replay_active);
++    com_put_str(line, &at, sizeof line, "\r\n");
++    ctrl_commit(line, at);
++}
++
++static void
++com_exec_command(const char *line)
++{
++    uint32_t id = k70_com_command_id(line);
++    if (id == K70_COM_CMD_PING) {
++        char buf[128];
++        uint32_t at = 0;
++        ctrl_begin(buf, &at, sizeof buf);
++        com_put_str(buf, &at, sizeof buf, "PONG tag=K70COM-1 boot=0x");
++        com_put_hex(buf, &at, sizeof buf, k70_com_api_boot_id(), 16);
++        com_put_str(buf, &at, sizeof buf, "\r\n");
++        ctrl_commit(buf, at);
++    } else if (id == K70_COM_CMD_STATUS) {
++        com_queue_status();
++    } else if (id == K70_COM_CMD_HELP) {
++        ctrl_push_str("K70COM/1 HELP commands=help,ping,status,replay\r\n");
++    } else if (id == K70_COM_CMD_REPLAY) {
++        uint64_t total = 0, oldest = 0, dropped = 0, overwritten = 0;
++        k70_com_ring_stats (&total, &oldest, &dropped, &overwritten);
++        c.replay_cursor64 = oldest;
++        c.replay_end64 = total;
++        __atomic_store_n (&c.replay_active, 1u, __ATOMIC_RELEASE);
++        com_marker_event("REPLAY_BEGIN", oldest, total, "kind", 1);
++    } else if (id == K70_COM_CMD_UNKNOWN) {
++        ctrl_push_str("K70COM/1 ERROR unknown_command\r\n");
++    }
++}
++
++/* ------------------------------ DWC3 primitives --------------------------- */
++
++static int
++com_epcmd(uint32_t ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
++{
++    if (__atomic_load_n (&c.failed, __ATOMIC_ACQUIRE) || ep >= 6u) return -1;
++    c_wr(EPBASE(ep) + 8u, p0);
++    c_wr(EPBASE(ep) + 4u, p1);
++    c_wr(EPBASE(ep) + 0u, p2);
++    c_wr(EPBASE(ep) + 12u, cmd | DWC_ACTIVE);
++    for (uint32_t n = 0; n < EP_CMD_POLLS; n++) {
++        uint32_t v = c_rd(EPBASE(ep) + 12u);
++        if ((v & DWC_ACTIVE) == 0u) {
++            if (((v >> 12) & 15u) != 0u) {
++                com_fail(K70_COM_FAIL_EP_CONFIG);
++                return -1;
++            }
++            if ((cmd & 15u) == EP_START) {
++                c.resource[ep] = (v >> 16) & 0x7fu;
++            }
++            return 0;
++        }
++        IOSleep(1);
++    }
++    com_fail(K70_COM_FAIL_EP_CONFIG);
++    return -1;
++}
++
++static void
++com_transfer(uint32_t ep, uint32_t buf, uint32_t length, uint32_t kind)
++{
++    if (__atomic_load_n (&c.failed, __ATOMIC_ACQUIRE)) return;
++    if (ep >= 6u || c.busy[ep] || buf > K70_COM_DMA_SIZE ||
++        length > K70_COM_DMA_SIZE - buf) {
++        com_fail(K70_COM_FAIL_TRANSFER);
++        return;
++    }
++    uint32_t off = trb_offset[ep];
++    uint64_t p = c.dma_pa + buf;
++    uint64_t t = c.dma_pa + off;
++    volatile uint32_t *trb = (volatile uint32_t *)(c.dma_va + off);
++    trb[0] = (uint32_t)p;
++    trb[1] = (uint32_t)(p >> 32);
++    trb[2] = length;
++    trb[3] = kind | TRB_FLAGS;
++    c.requested_len[ep] = length;
++    if (length != 0u) com_sync_dma(buf, length);
++    com_sync_dma(off, 16u);
++    c.busy[ep] = 1u;
++    (void)com_epcmd(ep, EP_START, (uint32_t)(t >> 32), (uint32_t)t, 0u);
++}
++
++static int
++com_complete(uint32_t ep)
++{
++    if (ep >= 6u || !c.busy[ep]) {
++        com_fail(K70_COM_FAIL_TRANSFER);
++        return -1;
++    }
++    com_sync_dma(trb_offset[ep], 16u);
++    volatile uint32_t *trb = (volatile uint32_t *)(c.dma_va + trb_offset[ep]);
++    uint32_t left = trb[2] & 0xffffffu;
++    if ((trb[3] & TRB_HWO) || (trb[2] >> 28) || left > c.requested_len[ep]) {
++        com_fail(K70_COM_FAIL_TRANSFER);
++        return -1;
++    }
++    c.busy[ep] = 0u;
++    return (int)(c.requested_len[ep] - left);
++}
++
++static void com_setup_arm(void)
++{
++    c.phase = PHASE_SETUP;
++    com_transfer(0u, K70_COM_SETUP_OFFSET, 8u, TRB_SETUP);
++}
++
++static void
++com_stall(void)
++{
++    (void)com_epcmd(0u, EP_STALL, 0u, 0u, 0u);
++    com_setup_arm();
++}
++
++static void
++com_receive_arm(void)
++{
++    if (c.configured && !c.busy[2]) com_transfer(2u, K70_COM_RX_OFFSET, K70_COM_RX_SIZE, TRB_NORMAL);
++}
++
++static void
++com_stop_data(void)
++{
++    for (uint32_t ep = 2u; ep < 6u; ep++) {
++        if (c.busy[ep]) {
++            if (!c.resource[ep] ||
++                com_epcmd(ep, EP_END | DWC_FORCE_REMOVE | (c.resource[ep] << 16), 0u, 0u, 0u)) return;
++            c.busy[ep] = 0u;
++        }
++    }
++    c_wr(DALEPENA, 3u);
++    __atomic_store_n (&c.configured, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n (&c.endpoints_ready, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n (&c.dtr, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n (&c.notify, 0u, __ATOMIC_RELEASE);
++}
++
++static void
++com_configure(void)
++{
++    if (c.configured || __atomic_load_n (&c.failed, __ATOMIC_ACQUIRE)) return;
++    if (!c.endpoints_ready) {
++        if (com_epcmd(0u, EP_START_CONFIG | (2u << 16), 0u, 0u, 0u) ||
++            com_epcmd(2u, EP_SET_CONFIG, (2u << 1) | (c.mps << 3), (1u << 8) | (2u << 25), 0u) ||
++            com_epcmd(2u, EP_SET_RESOURCE, 1u, 0u, 0u) ||
++            com_epcmd(3u, EP_SET_CONFIG, (2u << 1) | (c.mps << 3) | (1u << 17), (1u << 8) | (3u << 25), 0u) ||
++            com_epcmd(3u, EP_SET_RESOURCE, 1u, 0u, 0u) ||
++            com_epcmd(5u, EP_SET_CONFIG, (3u << 1) | (16u << 3) | (2u << 17), (1u << 8) | (8u << 16) | (5u << 25), 0u) ||
++            com_epcmd(5u, EP_SET_RESOURCE, 1u, 0u, 0u)) {
++            return;
++        }
++        c_wr(DALEPENA, 3u | (1u << 2) | (1u << 3) | (1u << 5));
++        __atomic_store_n (&c.endpoints_ready, 1u, __ATOMIC_RELEASE);
++    }
++    __atomic_store_n (&c.configured, 1u, __ATOMIC_RELEASE);
++    com_set_stage (K70_COM_STAGE_CONFIGURED);
++    com_receive_arm ();
++}
++
++static uint32_t
++com_string_desc(uint32_t index, uint8_t *data)
++{
++    if (index == 0u) {
++        data[0] = 4; data[1] = 3; data[2] = 0x09; data[3] = 0x04;
++        return 4u;
++    }
++    if (index >= (uint32_t)(sizeof usb_strings / sizeof usb_strings[0])) return 0u;
++    uint32_t n = 2u;
++    for (const char *s = usb_strings[index]; *s != 0 && n < 126u; s++) {
++        data[n++] = (uint8_t)*s;
++        data[n++] = 0u;
++    }
++    data[0] = (uint8_t)n; data[1] = 3u;
++    return n;
++}
++
++static void
++com_begin_live_session(void)
++{
++    uint64_t total = 0, oldest = 0, dropped = 0, overwritten = 0;
++    k70_com_ring_stats (&total, &oldest, &dropped, &overwritten);
++    c.live_cursor = oldest;
++    c.hist_end = total;
++    c.pending_kind = TX_NONE;
++    __atomic_store_n (&c.live_phase, STREAM_HISTORY, __ATOMIC_RELEASE);
++    __atomic_store_n (&c.replay_active, 0u, __ATOMIC_RELEASE);
++    com_marker_event("HISTORY_BEGIN", oldest, total, "lost", dropped);
++}
++
++static void
++com_handle_setup(void)
++{
++    com_sync_dma(K70_COM_SETUP_OFFSET, 8u);
++    const uint8_t *s = (const uint8_t *)(c.dma_va + K70_COM_SETUP_OFFSET);
++    uint8_t *data = (uint8_t *)(c.dma_va + K70_COM_DATA_OFFSET);
++    uint32_t value = s[2] | ((uint32_t)s[3] << 8);
++    uint32_t index = s[4] | ((uint32_t)s[5] << 8);
++    uint32_t length = s[6] | ((uint32_t)s[7] << 8);
++    uint32_t n = 0;
++    uint32_t kind = k70_com_request(s[0], s[1], (uint16_t)value, (uint16_t)index, (uint16_t)length);
++    c.data_in = (s[0] & 0x80u) != 0u;
++    c.set_line = 0u;
++    __atomic_add_fetch (&c.setups, 1u, __ATOMIC_RELAXED);
++    switch (kind) {
++    case K70_COM_REQ_DESC:
++        switch (value >> 8) {
++        case 1:
++            if (value & 255u) break;
++            for (uint32_t i = 0; i < sizeof k70_com_device_desc; i++) data[i] = k70_com_device_desc[i];
++            n = sizeof k70_com_device_desc;
++            break;
++        case 2:
++        case 7:
++            if (value & 255u) break;
++            for (uint32_t i = 0; i < sizeof k70_com_config_desc; i++) data[i] = k70_com_config_desc[i];
++            n = sizeof k70_com_config_desc;
++            data[1] = (uint8_t)(value >> 8);
++            for (uint32_t i = 0; i < n; ) {
++                uint32_t dlen = data[i];
++                if (dlen < 2u) break;
++                if (data[i + 1] == 5u && (data[i + 3] & 3u) == 2u) {
++                    uint32_t m = (value >> 8) == 7u ? (c.mps == 512u ? 64u : 512u) : c.mps;
++                    data[i + 4] = (uint8_t)m;
++                    data[i + 5] = (uint8_t)(m >> 8);
++                }
++                i += dlen;
++            }
++            break;
++        case 3:
++            n = com_string_desc(value & 255u, data);
++            break;
++        case 6:
++            if ((value & 255u) == 0u) {
++                for (uint32_t i = 0; i < sizeof k70_com_qualifier_desc; i++) data[i] = k70_com_qualifier_desc[i];
++                n = sizeof k70_com_qualifier_desc;
++            }
++            break;
++        default:
++            break;
++        }
++        if (n == 0u) { com_stall (); return; }
++        break;
++    case K70_COM_REQ_ADDRESS:
++        c_wr(DCFG, (c_rd(DCFG) & ~(127u << 3)) | (value << 3));
++        break;
++    case K70_COM_REQ_CONFIG:
++        if (value == 0u) {
++            if (c.configured) {
++                __atomic_store_n (&c.configured, 0u, __ATOMIC_RELEASE);
++                __atomic_store_n (&c.dtr, 0u, __ATOMIC_RELEASE);
++                __atomic_store_n (&c.notify, 0u, __ATOMIC_RELEASE);
++                __atomic_store_n (&c.live_phase, STREAM_NONE, __ATOMIC_RELEASE);
++                com_set_stage (K70_COM_STAGE_EP0_READY);
++            }
++        } else {
++            com_configure ();
++        }
++        break;
++    case K70_COM_REQ_GET_CONFIG:
++        data[0] = c.configured ? 1u : 0u;
++        n = 1u;
++        break;
++    case K70_COM_REQ_STATUS:
++        data[0] = 0; data[1] = 0;
++        n = 2u;
++        break;
++    case K70_COM_REQ_INTERFACE:
++        break;
++    case K70_COM_REQ_GET_INTERFACE:
++        data[0] = 0;
++        n = 1u;
++        break;
++    case K70_COM_REQ_SET_LINE:
++        c.set_line = 1u;
++        break;
++    case K70_COM_REQ_GET_LINE:
++        for (uint32_t i = 0; i < 7u; i++) data[i] = c.coding[i];
++        n = 7u;
++        break;
++    case K70_COM_REQ_CONTROL:
++        if (c.configured) {
++            uint32_t old = __atomic_load_n (&c.dtr, __ATOMIC_ACQUIRE);
++            uint32_t now_dtr = (value & 1u) != 0u;
++            __atomic_store_n (&c.dtr, now_dtr, __ATOMIC_RELEASE);
++            __atomic_store_n (&c.notify, 1u, __ATOMIC_RELEASE);
++            if (now_dtr && !old) {
++                com_set_stage (K70_COM_STAGE_DTR_OPEN);
++                if (c.busy[3]) __atomic_store_n (&c.restart_live, 1u, __ATOMIC_RELEASE);
++                else com_begin_live_session ();
++            } else if (!now_dtr && old) {
++                __atomic_store_n (&c.live_phase, STREAM_NONE, __ATOMIC_RELEASE);
++                __atomic_store_n (&c.replay_active, 0u, __ATOMIC_RELEASE);
++                com_set_stage (K70_COM_STAGE_CONFIGURED);
++            }
++        }
++        break;
++    case K70_COM_REQ_BREAK:
++        break;
++    case K70_COM_REQ_CLEAR_HALT: {
++        uint32_t ep = (index & 15u) * 2u + ((index >> 7) & 1u);
++        if (ep < 6u && c.busy[ep]) { com_fail (K70_COM_FAIL_TRANSFER); return; }
++        (void)com_epcmd(ep, EP_CLEAR_STALL, 0u, 0u, 0u);
++        break;
++    }
++    default:
++        com_stall ();
++        return;
++    }
++    if (__atomic_load_n (&c.failed, __ATOMIC_ACQUIRE)) return;
++    if (length == 0u) {
++        c.phase = PHASE_WAIT2;
++        return;
++    }
++    c.phase = PHASE_DATA;
++    if (c.data_in) {
++        uint32_t send = n < length ? n : length;
++        com_transfer(1u, K70_COM_DATA_OFFSET, send, TRB_DATA);
++    } else if (c.set_line) {
++        com_transfer(0u, K70_COM_DATA_OFFSET, 64u, TRB_DATA);
++    } else {
++        com_stall ();
++    }
++}
++
++static void
++com_receive_done(uint32_t length)
++{
++    com_sync_dma(K70_COM_RX_OFFSET, K70_COM_RX_SIZE);
++    __atomic_add_fetch (&c.rx_bytes, length, __ATOMIC_RELAXED);
++    const uint8_t *p = (const uint8_t *)(c.dma_va + K70_COM_RX_OFFSET);
++    for (uint32_t i = 0; i < length; i++) {
++        uint32_t ev = k70_com_line_feed (&c.line, (char)p[i]);
++        if (ev == 1u) {
++            com_exec_command (c.line.buf);
++            k70_com_line_reset (&c.line);
++        } else if (ev == 2u) {
++            ctrl_push_str("K70COM/1 ERROR command_too_long\r\n");
++        }
++    }
++    com_receive_arm ();
++}
++
++static void
++com_tx_complete(uint32_t n)
++{
++    uint32_t kind = c.pending_kind;
++    c.pending_kind = TX_NONE;
++    if (kind == TX_CTRL) {
++        uint32_t adv = n < c.pending_len ? n : c.pending_len;
++        c.ctrl_head = (c.ctrl_head + adv) % K70_COM_CTRL_QUEUE_SIZE;
++        __atomic_add_fetch (&c.tx_bytes, adv, __ATOMIC_RELAXED);
++    } else if (kind == TX_LIVE) {
++        c.live_cursor = c.pending_start + n;
++        __atomic_add_fetch (&c.tx_bytes, n, __ATOMIC_RELAXED);
++    } else if (kind == TX_REPLAY) {
++        c.replay_cursor64 += n;
++        __atomic_add_fetch (&c.tx_bytes, n, __ATOMIC_RELAXED);
++        if (c.replay_cursor64 >= c.replay_end64) {
++            __atomic_store_n (&c.replay_active, 0u, __ATOMIC_RELEASE);
++            com_marker_event("REPLAY_END", c.replay_cursor64, c.replay_end64, "kind", 2);
++        }
++    }
++    if (__atomic_exchange_n (&c.restart_live, 0u, __ATOMIC_ACQ_REL) != 0u) {
++        if (c.dtr) {
++            com_set_stage (K70_COM_STAGE_DTR_OPEN);
++            com_begin_live_session ();
++        }
++    }
++}
++
++static void
++com_transmit(void)
++{
++    if (!c.configured || !c.dtr || __atomic_load_n (&c.failed, __ATOMIC_ACQUIRE)) return;
++    if (c.notify && !c.busy[5]) {
++        uint8_t *msg = (uint8_t *)(c.dma_va + K70_COM_NOTIFY_OFFSET);
++        static const uint8_t note[10] = { 0xa1, 0x20, 0, 0, 0, 0, 2, 0, 3, 0 };
++        for (uint32_t i = 0; i < sizeof note; i++) msg[i] = note[i];
++        __atomic_store_n (&c.notify, 0u, __ATOMIC_RELEASE);
++        com_transfer(5u, K70_COM_NOTIFY_OFFSET, sizeof note, TRB_NORMAL);
++    }
++    if (c.busy[3]) return;
++
++    char *tx = (char *)(c.dma_va + K70_COM_TX_OFFSET);
++
++    /* 1. Control replies and event markers. */
++    uint32_t used = ctrl_used();
++    if (used != 0u) {
++        uint32_t len = used < K70_COM_TX_SIZE ? used : K70_COM_TX_SIZE;
++        if (len % c.mps == 0u) len--;
++        if (len == 0u) return;
++        for (uint32_t i = 0; i < len; i++) {
++            tx[i] = c.ctrl[(c.ctrl_head + i) % K70_COM_CTRL_QUEUE_SIZE];
++        }
++        c.pending_kind = TX_CTRL;
++        c.pending_len = len;
++        com_transfer(3u, K70_COM_TX_OFFSET, len, TRB_NORMAL);
++        return;
++    }
++
++    /* 2. Explicit replay operates on a historical snapshot; live cursor untouched. */
++    if (__atomic_load_n (&c.replay_active, __ATOMIC_ACQUIRE)) {
++        uint64_t total = 0, oldest = 0, dropped = 0, overwritten = 0;
++        k70_com_ring_stats (&total, &oldest, &dropped, &overwritten);
++        if (c.replay_cursor64 >= c.replay_end64) {
++            __atomic_store_n (&c.replay_active, 0u, __ATOMIC_RELEASE);
++            com_marker_event("REPLAY_END", c.replay_cursor64, c.replay_end64, "kind", 2);
++            return;
++        }
++        if (c.replay_cursor64 < oldest) {
++            uint64_t from = c.replay_cursor64;
++            c.replay_cursor64 = oldest;
++            com_marker_event("GAP", from, oldest, "lost", oldest - from);
++            return;
++        }
++        uint64_t end = c.replay_end64;
++        uint32_t max = K70_COM_TX_SIZE;
++        if (end - c.replay_cursor64 < max) max = (uint32_t)(end - c.replay_cursor64);
++        uint64_t t2 = 0, o2 = 0, l2 = 0;
++        uint32_t n = k70_com_ring_read(c.replay_cursor64, tx, max, &t2, &o2, &l2);
++        if (l2 != 0u) {
++            uint64_t from = c.replay_cursor64;
++            c.replay_cursor64 = o2;
++            com_marker_event("GAP", from, o2, "lost", l2);
++            return;
++        }
++        if (n == 0u) {
++            if (c.replay_cursor64 < end) {
++                uint64_t from = c.replay_cursor64;
++                c.replay_cursor64 = end;
++                com_marker_event("GAP", from, end, "lost", end - from);
++            }
++            return;
++        }
++        if (n % c.mps == 0u) n--;
++        if (n == 0u) return;
++        c.pending_kind = TX_REPLAY;
++        c.pending_len = n;
++        com_transfer(3u, K70_COM_TX_OFFSET, n, TRB_NORMAL);
++        return;
++    }
++
++    /* 3. Live stream: history snapshot then uninterrupted live cursor. */
++    uint32_t phase = __atomic_load_n (&c.live_phase, __ATOMIC_ACQUIRE);
++    if (phase == STREAM_NONE) return;
++    uint64_t total = 0, oldest = 0, dropped = 0, overwritten = 0;
++    k70_com_ring_stats (&total, &oldest, &dropped, &overwritten);
++    if (phase == STREAM_HISTORY && c.live_cursor >= c.hist_end) {
++        com_marker_event("LIVE_BEGIN", c.live_cursor, c.hist_end, "kind", 0);
++        __atomic_store_n (&c.live_phase, STREAM_LIVE, __ATOMIC_RELEASE);
++        com_set_stage (K70_COM_STAGE_LIVE);
++        return;
++    }
++    if (c.live_cursor < oldest) {
++        uint64_t from = c.live_cursor;
++        c.live_cursor = oldest;
++        com_marker_event("GAP", from, oldest, "lost", oldest - from);
++        return;
++    }
++    if (c.live_cursor >= total) return;
++    uint64_t maxw = total - c.live_cursor;
++    if (phase == STREAM_HISTORY) {
++        if (c.live_cursor >= c.hist_end) return;
++        if (c.hist_end - c.live_cursor < maxw) maxw = c.hist_end - c.live_cursor;
++    }
++    uint32_t max = maxw < K70_COM_TX_SIZE ? (uint32_t)maxw : K70_COM_TX_SIZE;
++    uint64_t t2 = 0, o2 = 0, l2 = 0;
++    uint32_t n = k70_com_ring_read(c.live_cursor, tx, max, &t2, &o2, &l2);
++    if (l2 != 0u) {
++        uint64_t from = c.live_cursor;
++        c.live_cursor = o2;
++        com_marker_event("GAP", from, o2, "lost", l2);
++        return;
++    }
++    if (n == 0u) return;
++    if (n % c.mps == 0u) n--;
++    if (n == 0u) return;
++    c.pending_kind = TX_LIVE;
++    c.pending_start = c.live_cursor;
++    c.pending_len = n;
++    com_transfer(3u, K70_COM_TX_OFFSET, n, TRB_NORMAL);
++}
++
++static void
++com_event(uint32_t e)
++{
++    if ((e & 1u) != 0u) {
++        if ((e & 0xfeu) != 0u) { com_fail (K70_COM_FAIL_EVENT_RING); return; }
++        uint32_t type = (e >> 8) & 15u;
++        if (type == 1u) {
++            if (c.configured) { com_fail (K70_COM_FAIL_BUS_RESET); return; }
++            c_wr(DCFG, c_rd(DCFG) & ~(127u << 3));
++        } else if (type == 2u) {
++            uint32_t speed = c_rd(DSTS) & 7u;
++            if (speed != 0u && speed != 1u && speed != 3u) { com_fail (K70_COM_FAIL_BUS_ERROR); return; }
++            c.mps = speed == 0u ? 512u : 64u;
++            (void)com_epcmd(0u, EP_SET_CONFIG, (64u << 3) | (2u << 30), (1u << 8) | (1u << 10), 0u);
++            (void)com_epcmd(1u, EP_SET_CONFIG, (64u << 3) | (2u << 30), (1u << 8) | (1u << 10) | (1u << 25), 0u);
++            com_set_stage (K70_COM_STAGE_EP0_READY);
++        } else if (type == 0u && c.configured) {
++            com_fail (K70_COM_FAIL_BUS_RESET);
++        } else if (type == 9u || type == 11u) {
++            com_fail (K70_COM_FAIL_OVERRUN);
++        }
++        return;
++    }
++    uint32_t ep = (e >> 1) & 31u;
++    uint32_t type = (e >> 6) & 15u;
++    uint32_t status = (e >> 12) & 15u;
++    if (type != 1u) return;
++    int n = com_complete(ep);
++    if (n < 0) return;
++    if ((status & 1u) != 0u) { com_fail (K70_COM_FAIL_BUS_ERROR); return; }
++    if (ep == 2u) { com_receive_done ((uint32_t)n); return; }
++    if (ep == 3u) { com_tx_complete ((uint32_t)n); return; }
++    if (ep == 5u) return;
++    if (ep > 1u) return;
++    switch (c.phase) {
++    case PHASE_SETUP:
++        if (ep != 0u || n != 8) com_fail (K70_COM_FAIL_CONTROL_ORDER);
++        else com_handle_setup ();
++        break;
++    case PHASE_DATA:
++        if (c.set_line) {
++            if (ep != 0u || n != 7) { com_fail (K70_COM_FAIL_CONTROL_ORDER); break; }
++            com_sync_dma(K70_COM_DATA_OFFSET, 64u);
++            const uint8_t *p = (const uint8_t *)(c.dma_va + K70_COM_DATA_OFFSET);
++            for (uint32_t i = 0; i < 7u; i++) c.coding[i] = p[i];
++        }
++        c.phase = PHASE_WAIT3;
++        break;
++    case PHASE_STATUS:
++        com_setup_arm ();
++        break;
++    default:
++        com_fail (K70_COM_FAIL_CONTROL_ORDER);
++        break;
++    }
++}
++
++/* Handle control status-stage events (transfer event type 3 with status 2). */
++static void
++com_event_status(uint32_t e)
++{
++    uint32_t ep = (e >> 1) & 31u;
++    uint32_t status = (e >> 12) & 15u;
++    if (ep <= 1u && status == 2u && (c.phase == PHASE_WAIT2 || c.phase == PHASE_WAIT3)) {
++        uint32_t direction = c.phase == PHASE_WAIT2 ? 1u : (c.data_in ? 0u : 1u);
++        if (ep != direction) { com_fail (K70_COM_FAIL_CONTROL_ORDER); return; }
++        uint32_t kind = c.phase == PHASE_WAIT3 ? TRB_STATUS3 : TRB_STATUS2;
++        c.phase = PHASE_STATUS;
++        com_transfer(ep, K70_COM_DATA_OFFSET, 0u, kind);
++    }
++}
++
++static void
++com_process_event(uint32_t e)
++{
++    if ((e & 1u) == 0u && ((e >> 6) & 15u) != 1u) {
++        com_event_status (e);
++    } else {
++        com_event (e);
++    }
++}
++
++static void
++com_thread(void *arg, wait_result_t result)
++{
++    (void)arg; (void)result;
++    while (!__atomic_load_n (&c.failed, __ATOMIC_ACQUIRE)) {
++        uint32_t count = c_rd(GEVNTCOUNT) & 0xffffu;
++        if (count > K70_COM_EVENT_SIZE || (count & 3u) != 0u) {
++            com_fail (K70_COM_FAIL_EVENT_RING);
++            break;
++        }
++        if (count != 0u) {
++            com_sync_dma(K70_COM_EVENT_OFFSET, K70_COM_EVENT_SIZE);
++            uint32_t budget = count;
++            if (budget > EVENT_BUDGET * 4u) budget = EVENT_BUDGET * 4u;
++            for (uint32_t i = 0; i < budget && !__atomic_load_n (&c.failed, __ATOMIC_ACQUIRE); i += 4u) {
++                uint32_t e = *(volatile uint32_t *)(c.dma_va + c.event_pos);
++                c.event_pos = (c.event_pos + 4u) % K70_COM_EVENT_SIZE;
++                __atomic_add_fetch (&c.events, 1u, __ATOMIC_RELAXED);
++                com_process_event (e);
++            }
++            if (!__atomic_load_n (&c.failed, __ATOMIC_ACQUIRE)) {
++                c_wr(GEVNTCOUNT, budget);
++            }
++        }
++        com_transmit ();
++        uint64_t deadline;
++        clock_interval_to_deadline (1u, NSEC_PER_MSEC, &deadline);
++        (void)assert_wait_deadline (&c.sleep_channel, THREAD_UNINT, deadline);
++        thread_block (THREAD_CONTINUE_NULL);
++    }
++    c_wr(DEVTEN, 0);
++    c_wr(DCTL, c_rd(DCTL) & ~DWC_RUN);
++    for (uint32_t i = 0; i < POLL_MS; i++) {
++        if ((c_rd(DSTS) & DWC_HALTED) != 0u) break;
++        IOSleep(1);
++    }
++    if ((c_rd(DSTS) & DWC_HALTED) != 0u && c.override_applied && c.qs_va != 0u) {
++        uint32_t hs = com_rd32(c.qs_va, 0x10u);
++        uint32_t ss = com_rd32(c.qs_va, 0x30u);
++        uint32_t mask_hs = (1u << 20) | (1u << 28);
++        com_wr32(c.qs_va, 0x10u, (hs & ~mask_hs) | (c.hs_override_orig & mask_hs));
++        com_wr32(c.qs_va, 0x30u, (ss & ~(1u << 24)) | (c.ss_override_orig & (1u << 24)));
++        c.override_applied = 0u;
++    }
++    thread_terminate (current_thread ());
++}
++
++static uint32_t
++com_smmu_identity(void)
++{
++    if (com_rd32(c.smmu_va, 0x20u) != 0x4c017e69u ||
++        com_rd32(c.smmu_va, 0x24u) != 0x60000046u ||
++        com_rd32(c.smmu_va, 0x0u) != 0x00280406u ||
++        com_rd32(c.smmu_va, 0x28u) != 0x5111u) {
++        com_fail_at (K70_COM_FAIL_SMMU_LAYOUT, K70_COM_STAGE_MAP_REFUSED);
++        return 0u;
++    }
++    uint32_t exact = 0, broad = 0, route = 0, smr_used = 0;
++    for (uint32_t i = 0; i < 105u; i++) {
++        uint32_t smr = com_rd32(c.smmu_va, 0x800u + 4u * i);
++        if (!k70_com_stream_covers(smr, K70_COM_SID40)) continue;
++        if (!k70_com_stream_exact(smr, K70_COM_SID40)) {
++            broad++;
++            if (smr_used == 0u) smr_used = smr;
++            continue;
++        }
++        exact++;
++        route = com_rd32(c.smmu_va, 0xc00u + 4u * i);
++    }
++    c.smmu_exact = exact; c.smmu_broad = broad; c.smmu_smr = smr_used; c.smmu_route = route;
++    if (broad != 0u || exact != 1u) {
++        com_fail_at (K70_COM_FAIL_SMMU_STREAM, K70_COM_STAGE_MAP_REFUSED);
++        return 0u;
++    }
++    uint32_t cbar = 0, sctlr = 1u;
++    if (((route >> 16) & 3u) == 0u) {
++        uint32_t cb = route & 255u;
++        if (cb >= 70u) { com_fail_at (K70_COM_FAIL_SMMU_ROUTE, K70_COM_STAGE_MAP_REFUSED); return 0u; }
++        cbar = com_rd32(c.smmu_va, 0x1000u + 4u * cb);
++        sctlr = com_rd32(c.smmu_va, 0x80000u + 0x1000u * cb);
++    }
++    c.smmu_cbar = cbar; c.smmu_sctlr = sctlr;
++    if (!k70_com_route_identity(route, cbar, sctlr)) {
++        com_fail_at (K70_COM_FAIL_SMMU_ROUTE, K70_COM_STAGE_MAP_REFUSED);
++        return 0u;
++    }
++    return 1u;
++}
++
++static void
++com_stop_engine(void)
++{
++    if (!__atomic_load_n (&c.controller_touched, __ATOMIC_ACQUIRE)) return;
++    c_wr(DEVTEN, 0);
++    c_wr(DCTL, c_rd(DCTL) & ~DWC_RUN);
++    uint32_t halted = 0;
++    for (uint32_t i = 0; i < POLL_MS; i++) {
++        if ((c_rd(DSTS) & DWC_HALTED) != 0u) { halted = 1u; break; }
++        IOSleep(1);
++    }
++    if (halted && c.override_applied && c.qs_va != 0u) {
++        uint32_t hs = com_rd32(c.qs_va, 0x10u);
++        uint32_t ss = com_rd32(c.qs_va, 0x30u);
++        uint32_t mask_hs = (1u << 20) | (1u << 28);
++        com_wr32(c.qs_va, 0x10u, (hs & ~mask_hs) | (c.hs_override_orig & mask_hs));
++        com_wr32(c.qs_va, 0x30u, (ss & ~(1u << 24)) | (c.ss_override_orig & (1u << 24)));
++        c.override_applied = 0u;
++    }
++    __atomic_store_n (&c.configured, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n (&c.dtr, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n (&c.live_phase, STREAM_NONE, __ATOMIC_RELEASE);
++}
++
++static void
++com_init_once(void)
++{
++    uint32_t boot_mode = k70_com_api_boot_mode();
++    c.requested = (boot_mode != 0u) ? 1u : 0u;
++    if (boot_mode == 0u) {
++        com_set_stage (K70_COM_STAGE_OFF);
++        return;
++    }
++    if (boot_mode == 2u) {
++        com_fail_at (K70_COM_FAIL_CONFIG_INVALID, K70_COM_STAGE_STOPPED);
++        return;
++    }
++
++    /* Read-only gates first: no controller write before every check and DMA pass. */
++    c.gcc_va = ml_io_map (GCC_BASE, 0x1000u);
++    if (c.gcc_va == 0u) { com_fail_at (K70_COM_FAIL_GCC_MAP, K70_COM_STAGE_MAP_REFUSED); return; }
++    c.gcc_power = com_rd32(c.gcc_va, 0x04u);
++    c.gcc_master = com_rd32(c.gcc_va, 0x18u);
++    c.gcc_cfg = com_rd32(c.gcc_va, 0x88u);
++    c.gcc_aggre = com_rd32(c.gcc_va, 0x8cu);
++    if (!k70_com_gcc_ready(c.gcc_power, c.gcc_master, c.gcc_cfg, c.gcc_aggre)) {
++        com_fail_at (K70_COM_FAIL_POWER, K70_COM_STAGE_POWER_UNAVAILABLE);
++        return;
++    }
++
++    c.usb_va = ml_io_map (USB_BASE, USB_WINDOW);
++    if (c.usb_va == 0u) { com_fail_at (K70_COM_FAIL_CTRL_MAP, K70_COM_STAGE_MAP_REFUSED); return; }
++    c.smmu_va = ml_io_map (SMMU_BASE, SMMU_WINDOW);
++    if (c.smmu_va == 0u) { com_fail_at (K70_COM_FAIL_SMMU_MAP, K70_COM_STAGE_MAP_REFUSED); return; }
++    c.qs_va = ml_io_map (QSCRATCH_BASE, 0x100u);
++    if (c.qs_va == 0u) { com_fail_at (K70_COM_FAIL_CTRL_MAP, K70_COM_STAGE_MAP_REFUSED); return; }
++
++    c.snps_id = c_rd(0xc120u);
++    c.hwparams0 = c_rd(0xc140u);
++    c.awidth = c.hwparams0 >> 24;
++    c.gctl = c_rd(GCTL);
++    if (((c.snps_id >> 16) != 0x5533u && (c.snps_id >> 16) != 0x3331u) ||
++        ((c.gctl >> 12) & 3u) != 2u) {
++        com_fail_at (K70_COM_FAIL_CONTROLLER_ID, K70_COM_STAGE_OWNER_BUSY);
++        return;
++    }
++    if (c.awidth < 36u || c.awidth > 64u) {
++        com_fail_at (K70_COM_FAIL_DMA_RANGE, K70_COM_STAGE_DMA_REFUSED);
++        return;
++    }
++    if (!com_smmu_identity ()) return;
++
++    c.dctl_before = c_rd(DCTL);
++    c.dsts_before = c_rd(DSTS);
++    c.deven_before = c_rd(DEVTEN);
++    if ((c.dsts_before & DWC_HALTED) == 0u || (c.dctl_before & DWC_RUN) != 0u ||
++        c.deven_before != 0u || c_rd(GEVNTADRLO) != 0u || c_rd(GEVNTADRHI) != 0u ||
++        c_rd(GEVNTSIZ) != 0u || (c_rd(GEVNTCOUNT) & 0xffffu) != 0u) {
++        com_fail_at (K70_COM_FAIL_OWNER_ACTIVE, K70_COM_STAGE_OWNER_BUSY);
++        return;
++    }
++
++    uint64_t ctr = 0;
++    __asm__ volatile ("mrs %0, ctr_el0" : "=r"(ctr));
++    int line_bytes = k70_com_cache_line_from_ctr(ctr);
++    if (line_bytes <= 0) { com_fail_at (K70_COM_FAIL_DMA_CACHE_LINE, K70_COM_STAGE_DMA_REFUSED); return; }
++    c.cache_line = (uint32_t)line_bytes;
++
++    vm_offset_t dma_va = 0;
++    kern_return_t kr = kmem_alloc_contig (kernel_map, &dma_va, K70_COM_DMA_SIZE,
++        K70_COM_DMA_ALIGN - 1u, 0x93ffffu, 3u,
++        KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++    if (kr != KERN_SUCCESS || dma_va == 0u) {
++        com_fail_at (K70_COM_FAIL_DMA_ALLOC, K70_COM_STAGE_DMA_REFUSED);
++        return;
++    }
++    c.dma_va = dma_va;
++    ppnum_t pn = pmap_find_phys (kernel_pmap, (addr64_t)dma_va);
++    if (pn == 0u) { com_fail_at (K70_COM_FAIL_DMA_RANGE, K70_COM_STAGE_DMA_REFUSED); return; }
++    c.dma_pa = ptoa_64(pn);
++    if (!k70_com_dma_allowed (c.dma_pa, K70_COM_DMA_SIZE, c.awidth)) {
++        com_fail_at (K70_COM_FAIL_DMA_RANGE, K70_COM_STAGE_DMA_REFUSED);
++        return;
++    }
++    for (uint32_t off = 0; off < K70_COM_DMA_SIZE; off += PAGE_SIZE) {
++        ppnum_t page = pmap_find_phys (kernel_pmap, (addr64_t)(dma_va + off));
++        if (page == 0u || ptoa_64(page) != c.dma_pa + off) {
++            com_fail_at (K70_COM_FAIL_DMA_RANGE, K70_COM_STAGE_DMA_REFUSED);
++            return;
++        }
++    }
++
++    /* All preflight gates passed. From here the controller may be written. */
++    c.mps = 512u;
++    c.coding[0] = 0x00; c.coding[1] = 0xc2; c.coding[2] = 0x01;
++    c.coding[3] = 0; c.coding[4] = 0; c.coding[5] = 0; c.coding[6] = 8;
++    c.phase = PHASE_SETUP;
++    com_sync_dma(0u, K70_COM_DMA_SIZE);
++
++    /* Stop any old device DMA before replacing descriptor memory. */
++    __atomic_store_n (&c.controller_touched, 1u, __ATOMIC_RELEASE);
++    c_wr(DEVTEN, 0);
++    c_wr(DCTL, c_rd(DCTL) & ~DWC_RUN);
++    uint32_t i;
++    for (i = 0; i < POLL_MS; i++) {
++        if ((c_rd(DSTS) & DWC_HALTED) != 0u) break;
++        IOSleep(1);
++    }
++    if ((c_rd(DSTS) & DWC_HALTED) == 0u) { com_fail (K70_COM_FAIL_CONTROLLER_HALT); com_stop_engine (); return; }
++    c_wr(DCTL, DWC_RESET);
++    for (i = 0; i < POLL_MS; i++) {
++        if ((c_rd(DCTL) & DWC_RESET) == 0u) break;
++        IOSleep(1);
++    }
++    if ((c_rd(DCTL) & DWC_RESET) != 0u) { com_fail (K70_COM_FAIL_CONTROLLER_RESET); com_stop_engine (); return; }
++    com_sync_dma(0u, K70_COM_DMA_SIZE);
++    c_wr(GEVNTADRLO, (uint32_t)c.dma_pa);
++    c_wr(GEVNTADRHI, (uint32_t)(c.dma_pa >> 32));
++    if (c_rd(GEVNTADRLO) != (uint32_t)c.dma_pa ||
++        c_rd(GEVNTADRHI) != (uint32_t)(c.dma_pa >> 32)) {
++        com_fail (K70_COM_FAIL_EVENT_READBACK);
++        com_stop_engine ();
++        return;
++    }
++    c_wr(GEVNTSIZ, (1u << 31) | K70_COM_EVENT_SIZE);
++    c_wr(GEVNTCOUNT, c_rd(GEVNTCOUNT) & 0xffffu);
++    c_wr(DCFG, c_rd(DCFG) & ~(7u | (127u << 3)));
++    if (com_epcmd(0u, EP_START_CONFIG, 0u, 0u, 0u) ||
++        com_epcmd(0u, EP_SET_CONFIG, 64u << 3, (1u << 8) | (1u << 10), 0u) ||
++        com_epcmd(0u, EP_SET_RESOURCE, 1u, 0u, 0u) ||
++        com_epcmd(1u, EP_SET_CONFIG, 64u << 3, (1u << 8) | (1u << 10) | (1u << 25), 0u) ||
++        com_epcmd(1u, EP_SET_RESOURCE, 1u, 0u, 0u)) {
++        com_stop_engine ();
++        return;
++    }
++    c_wr(DALEPENA, 3u);
++    com_setup_arm ();
++    if (__atomic_load_n (&c.failed, __ATOMIC_ACQUIRE)) { com_stop_engine (); return; }
++    com_set_stage (K70_COM_STAGE_EP0_READY);
++
++    /* Preserve and apply the Qualcomm VBUS/session override only after all gates.
++     * This matches the upstream hardware-validated sequence; it is reported in
++     * status via the saved original values and restored on halt. */
++    c.hs_override_orig = com_rd32(c.qs_va, 0x10u);
++    c.ss_override_orig = com_rd32(c.qs_va, 0x30u);
++    com_wr32(c.qs_va, 0x10u, c.hs_override_orig | (1u << 20) | (1u << 28));
++    com_wr32(c.qs_va, 0x30u, c.ss_override_orig | (1u << 24));
++    c.override_applied = 1u;
++
++    c_wr(DEVTEN, 7u | (1u << 9) | (1u << 11));
++    c_wr(DCTL, c_rd(DCTL) | DWC_RUN);
++    for (i = 0; i < POLL_MS; i++) {
++        if ((c_rd(DSTS) & DWC_HALTED) == 0u) break;
++        IOSleep(1);
++    }
++    if ((c_rd(DSTS) & DWC_HALTED) != 0u) { com_fail (K70_COM_FAIL_CONTROLLER_RUN); com_stop_engine (); return; }
++    thread_t thread = NULL;
++    if (kernel_thread_start (com_thread, NULL, &thread) != KERN_SUCCESS) {
++        com_fail (K70_COM_FAIL_THREAD);
++        com_stop_engine ();
++        return;
++    }
++    thread_deallocate (thread);
++}
++
++void
++k70_usb_com_start(void)
++{
++    if (c.attempted) return;
++    c.attempted = 1u;
++    com_init_once ();
++}
++
++static void
++com_put_record_u32(uint8_t *dst, uint32_t off, uint32_t v)
++{
++    dst[off + 0u] = (uint8_t)v;
++    dst[off + 1u] = (uint8_t)(v >> 8);
++    dst[off + 2u] = (uint8_t)(v >> 16);
++    dst[off + 3u] = (uint8_t)(v >> 24);
++}
++
++void
++k70_com_record_write(void *dst_ptr, uint32_t length)
++{
++    if (dst_ptr == NULL || length < K70_COM_RECORD_LENGTH) return;
++    uint8_t *dst = (uint8_t *)dst_ptr;
++    for (uint32_t i = 0; i < K70_COM_RECORD_LENGTH; i++) dst[i] = 0;
++    uint64_t total = 0, oldest = 0, dropped = 0, overwritten = 0;
++    k70_com_ring_stats (&total, &oldest, &dropped, &overwritten);
++    uint32_t stage = __atomic_load_n (&c.stage, __ATOMIC_ACQUIRE);
++    com_put_record_u32(dst, K70_COM_REC_MAGIC, K70_COM_RECORD_MAGIC);
++    com_put_record_u32(dst, K70_COM_REC_VERSION, K70_COM_RECORD_VERSION);
++    com_put_record_u32(dst, K70_COM_REC_LENGTH, K70_COM_RECORD_LENGTH);
++    com_put_record_u32(dst, K70_COM_REC_STAGE, stage);
++    com_put_record_u32(dst, K70_COM_REC_FAIL, __atomic_load_n (&c.fail_code, __ATOMIC_ACQUIRE));
++    com_put_record_u32(dst, K70_COM_REC_REQUESTED, c.requested);
++    com_put_record_u32(dst, K70_COM_REC_POLICY_MODE, k70_com_api_policy_mode());
++    com_put_record_u32(dst, K70_COM_REC_RESET_ENABLED, k70_com_api_reset_enabled());
++    com_put_record_u32(dst, K70_COM_REC_RESET_CALLS, k70_com_api_reset_calls());
++    com_put_record_u32(dst, K70_COM_REC_CONFIGURED, c.configured);
++    com_put_record_u32(dst, K70_COM_REC_DTR, c.dtr);
++    com_put_record_u32(dst, K70_COM_REC_FAILED, __atomic_load_n (&c.failed, __ATOMIC_ACQUIRE));
++    com_put_record_u32(dst, K70_COM_REC_EVENTS, __atomic_load_n (&c.events, __ATOMIC_RELAXED));
++    com_put_record_u32(dst, K70_COM_REC_SETUPS, __atomic_load_n (&c.setups, __ATOMIC_RELAXED));
++    com_put_record_u32(dst, K70_COM_REC_TX_BYTES, (uint32_t)__atomic_load_n (&c.tx_bytes, __ATOMIC_RELAXED));
++    com_put_record_u32(dst, K70_COM_REC_RX_BYTES, (uint32_t)__atomic_load_n (&c.rx_bytes, __ATOMIC_RELAXED));
++    com_put_record_u32(dst, K70_COM_REC_RING_TOTAL_LO, (uint32_t)total);
++    com_put_record_u32(dst, K70_COM_REC_RING_TOTAL_HI, (uint32_t)(total >> 32));
++    com_put_record_u32(dst, K70_COM_REC_RING_OLDEST_LO, (uint32_t)oldest);
++    com_put_record_u32(dst, K70_COM_REC_RING_OLDEST_HI, (uint32_t)(oldest >> 32));
++    com_put_record_u32(dst, K70_COM_REC_DROPPED_LO, (uint32_t)dropped);
++    com_put_record_u32(dst, K70_COM_REC_DROPPED_HI, (uint32_t)(dropped >> 32));
++    com_put_record_u32(dst, K70_COM_REC_OVERWRITE_LO, (uint32_t)overwritten);
++    com_put_record_u32(dst, K70_COM_REC_OVERWRITE_HI, (uint32_t)(overwritten >> 32));
++    com_put_record_u32(dst, K70_COM_REC_LIVE_PHASE, __atomic_load_n (&c.live_phase, __ATOMIC_ACQUIRE));
++    com_put_record_u32(dst, K70_COM_REC_REPLAY_ACTIVE, __atomic_load_n (&c.replay_active, __ATOMIC_ACQUIRE));
++    com_put_record_u32(dst, K70_COM_REC_LAST_ERROR, __atomic_load_n (&c.fail_code, __ATOMIC_ACQUIRE));
++    com_put_record_u32(dst, K70_COM_REC_LAST_FAIL, __atomic_load_n (&c.fail_stage, __ATOMIC_ACQUIRE));
++    com_put_record_u32(dst, K70_COM_REC_CTRL_DROPPED, __atomic_load_n (&c.ctrl_dropped, __ATOMIC_RELAXED));
++}
