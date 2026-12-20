@@ -22,3 +22,4 @@ vermeer-8g-bootstrap-tables.patch
 vermeer-observer-ring-irq.patch
 vermeer-decmpfs-aligned-fetch.patch
 vermeer-panic-deadlock-watchdog.patch
+vermeer-d-mode-observer.patch
