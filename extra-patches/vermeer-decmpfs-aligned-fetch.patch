@@ -1,0 +1,56 @@
+diff --git a/bsd/kern/decmpfs.c b/bsd/kern/decmpfs.c
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -1541,13 +1541,46 @@
+ 						.size = inval_size,
+ 					};
+ 
+-					err = decmpfs_fetch_uncompressed_data(vp, cp, hdr, l_uplPos,
+-					    MIN(l_uplSize, inval_size), 1, &l_vec, &l_did_read);
++					/*
++					 * Decompress whole verify blocks and copy the invalid run from them.
++					 * Fetching a sub-page range directly (4 KiB pages in a 16 KiB verify
++					 * block) can return wrong bytes from the LZBITMAP decompressor. An
++					 * invalid run may span more than one verify block.
++					 */
++					{
++						size_t need = MIN((size_t)l_uplSize, (size_t)inval_size);
++						size_t copied = 0;
++						void *block_buf = kalloc_data(verify_block_size, Z_WAITOK);
++						if (block_buf == NULL) {
++							err = ENOMEM;
++						} else {
++							while (!err && copied < need) {
++								off_t pos = l_uplPos + (off_t)copied;
++								off_t block_pos = pos & ~(off_t)(verify_block_size - 1);
++								size_t at = (size_t)(pos - block_pos);
++								size_t chunk = MIN(need - copied, verify_block_size - at);
++								uint64_t block_read = 0;
++								decmpfs_vector block_vec = (decmpfs_vector) { .buf = block_buf, .size = verify_block_size };
+ 
+-					if (!err && (l_did_read != inval_size) && (l_uplSize > inval_size)) {
+-						ErrorLogWithPath("Unexpected size fetch of decompressed data, l_uplSize = %d, l_did_read = %d, inval_size = %d\n",
+-						    (int)l_uplSize, (int)l_did_read, (int)inval_size);
+-						err = EINVAL;
++								err = decmpfs_fetch_uncompressed_data(vp, cp, hdr, block_pos,
++								    verify_block_size, 1, &block_vec, &block_read);
++								if (!err && block_read < verify_block_size) {
++									if (block_pos + (off_t)verify_block_size <= (off_t)hdr->uncompressed_size) {
++										err = EINVAL;
++									} else {
++										memset((char*)block_buf + block_read, 0, verify_block_size - block_read);
++									}
++								}
++								if (!err) {
++									memcpy((char*)l_vec.buf + copied, (char*)block_buf + at, chunk);
++									copied += chunk;
++								}
++							}
++							kfree_data(block_buf, verify_block_size);
++						}
++						if (!err) {
++							l_did_read = copied;
++						}
+ 					}
+ 				} else {
+ 					/* no invalid pages left */
