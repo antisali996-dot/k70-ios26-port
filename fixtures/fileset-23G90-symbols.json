@@ -577,21 +577,21 @@
   {
    "original": "0xfffffe000a6909fc",
    "original_size": 32,
-   "original_sha256": "7b6e293e5bdc61a563e08202f2d574e7f41b9e0bc3b6e44b1c7d00c385bd5268",
+   "original_sha256": "692763405f33c5dbb919eaafa585ef02d831fc2fd335d5db1d40ba37a4c7a237",
    "native_symbol": "_Debugger",
    "evidence": "Reviewed donor function from pinned 23G90 kernelcache fallback-0x19000000: k70 panic/debugger hook patch changes neighboring debug.c code, so the shape-based pairing of this wrapper was lost; exact donor bytes and original SHA-256 were recovered from work/ipsw/iPhone18,3_26.6.2_23G90_Restore.ipsw kernelcache.release.v57 (decompressed SHA-256 a17cd978...), resolving 2 AppleARMPlatform call sites."
   },
   {
    "original": "0xfffffe000aea25dc",
    "original_size": 48,
-   "original_sha256": "33a0849801c010503eecf623748a331aa8cac55dd5e6ae681750e44735b5fe8e",
+   "original_sha256": "b16c1bc6bf599c998e07e723bcd40225898857393e7340ad4f0ffc0dd366332c",
    "native_symbol": "_PE_enter_debugger",
    "evidence": "Reviewed donor function from pinned 23G90 kernelcache (decompressed SHA-256 a17cd978...): exact function bytes and original SHA-256 recovered from the local IPSW; anchors original kext calls from AppleARMPlatform, IOHIDFamily and IOUSBDeviceFamily (10 sites) after debug/FIQ changes shifted reference-order pairing."
   },
   {
    "original": "0xfffffe000a8e2290",
    "original_size": 2236,
-   "original_sha256": "e5d6b520570550c527e0786cc0326de04be1ce97326aa0eba7bb5b1630aa79e5",
+   "original_sha256": "c03a171b5993df0845aea98606717516c27402f1856ec8e0d2d5c75cea9a6520",
    "native_symbol": "_decmpfs_pagein_compressed",
    "evidence": "Reviewed donor function from pinned 23G90 kernelcache (decompressed SHA-256 a17cd978...): exact 2236-byte donor function and SHA-256 recovered from the local IPSW; the 4 KiB decompression fix intentionally changes this native function, so APFS imports (3 sites) are bound by reviewed identity instead of shape."
   }
