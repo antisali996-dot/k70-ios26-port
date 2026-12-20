@@ -431,6 +431,7 @@ static void hostSlotGive (const UfsSlot &slot, bool pooled)
 static constexpr unsigned kBusyRetries = 50;
 static bool hostRetryable (IOReturn status, uint32_t scsi, unsigned attempt)
 {
+  if (gHostPanic) return false;   // emergency path: one bounded attempt per command
   if (status != kIOReturnNotReady || (scsi != 0x08 && scsi != 0x28) || attempt >= kBusyRetries) return false;
   IODelay (attempt < 4 ? 50U << attempt : 1000U);
   return true;

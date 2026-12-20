@@ -1,16 +1,20 @@
 --- a/pexpert/arm/k70_formal_diag.c
 +++ b/pexpert/arm/k70_formal_diag.c
-@@ -43,6 +43,9 @@
+@@ -41,8 +41,13 @@
+ 
+ #include <IOKit/IOPlatformExpert.h>
  #include <kern/thread.h>
++#include <machine/machine_routines.h>
  #include <pexpert/pexpert.h>
  extern void IOSleep(unsigned int);
 +extern int native_ufs_log_panic (void);
++extern void k70_saved_state_snapshot (uint64_t *out);
 +static void k70_watchdog_check_irq (void);
 +void k70_panic_flush_hook (const char *message, unsigned long caller);
  
  /* K70 persistent boot log: mirror the scrolling text into a RAM ring and let a kernel thread
   * copy it to the UFS log window (last 32 MiB of the unixnu partition) every second while the
-@@ -705,6 +708,8 @@
+@@ -705,6 +710,8 @@
  	(void) cpsr;
  	(void) sp;
  	__atomic_add_fetch(&g_state.irqs, 1, __ATOMIC_RELAXED);
@@ -19,7 +23,15 @@
  	/* IRQ path only records; rendering is deferred. */
  }
  
-@@ -874,6 +879,7 @@
+@@ -869,11 +876,15 @@
+ #define K70_LOG_IO_OFFSET 632u
+ #define K70_LOG_IO_MAGIC 0x4f49374bu                 /* "K7IO" */
+ #define K70_LOG_IO_VERSION 2u
++#define K70_LOG_WD_OFFSET 656u
++#define K70_LOG_WD_MAGIC 0x4457374bu                 /* "K7WD" */
++#define K70_LOG_WD_VERSION 1u
+ #define K70_REBOOT_NONE 0u
+ #define K70_REBOOT_PID1_FATAL 1u
  #define K70_REBOOT_IDLE 2u
  #define K70_REBOOT_MAX_UPTIME 3u
  #define K70_REBOOT_PANIC_FLUSH 4u
@@ -27,7 +39,7 @@
  static uint32_t
  k70_log_panel_sum (void)
  {
-@@ -921,6 +927,16 @@
+@@ -921,13 +932,33 @@
  static uint32_t k70_log_elapsed_secs;
  static uint32_t k70_log_auto_reboot_secs;
  static uint32_t k70_log_auto_reboot_max_secs;
@@ -36,16 +48,43 @@
 +static volatile uint64_t k70_log_heartbeat;
 +static volatile uint64_t k70_watchdog_origin;
 +static volatile uint64_t k70_watchdog_next;
++static volatile uint32_t k70_watchdog_enabled;
++static volatile uint64_t k70_watchdog_irq_checks;
++static volatile uint64_t k70_writer_loops;
 +static uint32_t k70_emergency_claim;
-+static char k70_emergency_text[512];
++static char k70_emergency_text[1024];
 +static volatile uint32_t k70_emergency_text_len;
++static uint32_t k70_test_panic_secs;
++static uint32_t k70_test_writer_stall_secs;
 +static uint8_t k70_emergency_text_block[K70_LOG_TEXT_BLOCKS * 4096] __attribute__((aligned(4096)));
 +static uint8_t k70_emergency_header_block[4096] __attribute__((aligned(4096)));
  
  static uint64_t
  k70_log_counter (void)
-@@ -965,7 +981,7 @@
+ {
+ 	uint64_t value = 0;
+ #if defined(__aarch64__)
+-	__asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(value));
++	__asm__ volatile(
++		"isb\n\t"
++		"mrs %0, cntpct_el0"
++		: "=r" (value)
++		:
++		: "memory");
+ #endif
+ 	return value;
+ }
+@@ -963,9 +994,16 @@
+ 	destination[offset + 3u] = (uint8_t)(value >> 24);
+ }
  
++static void
++k70_log_put_u64 (uint8_t *destination, uint32_t offset, uint64_t value)
++{
++	k70_log_put_u32 (destination, offset, (uint32_t)value);
++	k70_log_put_u32 (destination, offset + 4u, (uint32_t)(value >> 32));
++}
++
  /* Write text blocks 1..7, sync, write the header block 0, sync. */
  static void
 -k70_log_write_snapshot (uint32_t head, uint32_t panel)
@@ -53,7 +92,7 @@
  {
  	uint32_t length = head < K70_TEXT_RING ? head : K70_TEXT_RING;
  	uint32_t start = head - length;
-@@ -973,7 +989,17 @@
+@@ -973,14 +1011,24 @@
  	uint64_t now = k70_log_counter ();
  	uint32_t index;
  	for (index = 0; index < K70_LOG_TEXT_BLOCKS * 4096; index++) {
@@ -72,7 +111,16 @@
  	}
  	header.magic = K70_LOG_MAGIC;
  	header.boot_id = k70_log_boot_id;
-@@ -989,34 +1015,40 @@
+-	header.uptime_seconds = now > k70_log_boot_id ? (now - k70_log_boot_id) / k70_log_frequency : 0;
++	header.uptime_seconds = (k70_log_frequency != 0u && now > k70_log_boot_id) ? (now - k70_log_boot_id) / k70_log_frequency : 0;
+ 	header.total = head;
+ 	header.version = K70_LOG_VERSION;
+-	header.sequence = ++k70_log_sequence;
++	header.sequence = __atomic_add_fetch (&k70_log_sequence, 1u, __ATOMIC_RELAXED);
+ 	header.length = length;
+ 	header.stages = g_state.stages;
+ 	header.irqs = g_state.irqs;
+@@ -989,34 +1037,65 @@
  	header.log_count = g_state.log_count;
  	header.reserved0 = now;
  	header.reserved1 = k70_log_frequency;
@@ -117,6 +165,31 @@
 +	k70_log_put_u32 (header_block, K70_LOG_IO_OFFSET + 8u, (uint32_t)reads);
 +	k70_log_put_u32 (header_block, K70_LOG_IO_OFFSET + 12u, (uint32_t)(reads >> 32));
 +	k70_log_put_u32 (header_block, K70_LOG_IO_OFFSET + 16u, (uint32_t)__atomic_load_n (&k70_log_drop_count, __ATOMIC_RELAXED));
++	{
++		uint64_t origin = __atomic_load_n (&k70_watchdog_origin, __ATOMIC_ACQUIRE);
++		uint64_t freq = __atomic_load_n (&k70_log_frequency, __ATOMIC_ACQUIRE);
++		uint64_t heartbeat = __atomic_load_n (&k70_log_heartbeat, __ATOMIC_ACQUIRE);
++		uint64_t current = k70_log_counter ();
++		uint32_t uptime = (origin != 0u && freq != 0u && current > origin) ? (uint32_t)((current - origin) / freq) : 0u;
++		uint32_t hb_age = (heartbeat != 0u && freq != 0u && current > heartbeat) ? (uint32_t)((current - heartbeat) / freq) : 0u;
++		uint32_t flags = (__atomic_load_n (&k70_watchdog_enabled, __ATOMIC_ACQUIRE) ? 1u : 0u) |
++		    (k70_log_opened ? 2u : 0u) | (__atomic_load_n (&k70_emergency_text_len, __ATOMIC_ACQUIRE) ? 4u : 0u);
++		k70_log_put_u32 (header_block, K70_LOG_WD_OFFSET + 0u, K70_LOG_WD_MAGIC);
++		k70_log_put_u32 (header_block, K70_LOG_WD_OFFSET + 4u, K70_LOG_WD_VERSION);
++		k70_log_put_u32 (header_block, K70_LOG_WD_OFFSET + 8u, flags);
++		k70_log_put_u32 (header_block, K70_LOG_WD_OFFSET + 12u, __atomic_load_n (&k70_log_auto_reboot_secs, __ATOMIC_ACQUIRE));
++		k70_log_put_u32 (header_block, K70_LOG_WD_OFFSET + 16u, __atomic_load_n (&k70_log_auto_reboot_max_secs, __ATOMIC_ACQUIRE));
++		k70_log_put_u32 (header_block, K70_LOG_WD_OFFSET + 20u, uptime);
++		k70_log_put_u32 (header_block, K70_LOG_WD_OFFSET + 24u, hb_age);
++		k70_log_put_u32 (header_block, K70_LOG_WD_OFFSET + 28u, (uint32_t)__atomic_load_n (&k70_watchdog_irq_checks, __ATOMIC_RELAXED));
++		k70_log_put_u32 (header_block, K70_LOG_WD_OFFSET + 32u, (uint32_t)__atomic_load_n (&k70_writer_loops, __ATOMIC_RELAXED));
++		k70_log_put_u32 (header_block, K70_LOG_WD_OFFSET + 36u, 0u);
++		k70_log_put_u64 (header_block, K70_LOG_WD_OFFSET + 40u, origin);
++		k70_log_put_u64 (header_block, K70_LOG_WD_OFFSET + 48u, freq);
++		k70_log_put_u64 (header_block, K70_LOG_WD_OFFSET + 56u, heartbeat);
++		k70_log_put_u64 (header_block, K70_LOG_WD_OFFSET + 64u, current);
++		k70_log_put_u64 (header_block, K70_LOG_WD_OFFSET + 72u, g_state.irqs);
++	}
 +	if (native_ufs_log_write (1, K70_LOG_TEXT_BLOCKS, text_block)) {
 +		if (native_ufs_log_sync () && native_ufs_log_write (0, 1, header_block) && native_ufs_log_sync ()) {
  			k70_log_last_head = head;
@@ -134,7 +207,7 @@
  /* K70 (SM8550) EL1 reset back to the default slot. It only asks for a normal PSCI
   * SYSTEM_RESET; it never touches the slot/SPMI state, so slot A (HyperOS) is default. */
  static void __attribute__((noreturn))
-@@ -1053,6 +1085,179 @@
+@@ -1053,6 +1132,284 @@
  	k70_auto_reboot_now ();
  }
  
@@ -177,14 +250,13 @@
 +}
 +
 +/* Lockless emergency append: never takes k70_text_lock, so it works when the panic or
-+ * watchdog interrupted a CPU that holds that lock. */
++ * watchdog interrupted a CPU that holds that lock. The text may contain newlines. */
 +static void
-+k70_text_emergency_line (const char *s)
++k70_text_emergency_text (const char *s, uint32_t length)
 +{
 +	uint32_t position = __atomic_load_n (&k70_text_head, __ATOMIC_RELAXED);
-+	unsigned int index;
-+	if (s == NULL) return;
-+	for (index = 0; s[index] != 0 && index < 240u; index++) {
++	uint32_t index;
++	for (index = 0; index < length && index < 1000u; index++) {
 +		k70_text_ring[position % K70_TEXT_RING] = s[index];
 +		position++;
 +	}
@@ -194,18 +266,64 @@
 +}
 +
 +static void
-+k70_set_emergency_line (const char *line)
++k70_set_emergency_text (const char *text, uint32_t length)
 +{
-+	unsigned int at = 0;
-+	uint32_t length;
-+	char saved[K70_LOG_STRING_LEN];
-+	at = k70_append_str (k70_emergency_text, 0, sizeof k70_emergency_text, line);
-+	length = at;
-+	__atomic_store_n (&k70_emergency_text_len, length, __ATOMIC_RELEASE);
-+	for (at = 0; at + 1u < sizeof saved && at < length; at++) saved[at] = k70_emergency_text[at];
-+	saved[at] = 0;
-+	k70_log_copy_string ((uint8_t *)g_state.critical, saved);
-+	k70_text_emergency_line (k70_emergency_text);
++	char first_line[K70_LOG_STRING_LEN];
++	uint32_t copy;
++	uint32_t index;
++	if (text == NULL) return;
++	copy = length < sizeof k70_emergency_text ? length : (uint32_t)sizeof k70_emergency_text - 1u;
++	for (index = 0; index < copy; index++) k70_emergency_text[index] = text[index];
++	k70_emergency_text[copy] = 0;
++	__atomic_store_n (&k70_emergency_text_len, copy, __ATOMIC_RELEASE);
++	for (index = 0; index + 1u < sizeof first_line && index < copy &&
++	    text[index] != '\n' && text[index] != 0; index++) first_line[index] = text[index];
++	first_line[index] = 0;
++	k70_log_copy_string ((uint8_t *)g_state.critical, first_line);
++	k70_text_emergency_text (k70_emergency_text, copy);
++}
++
++static uint64_t
++k70_seconds_ticks (uint64_t seconds)
++{
++	uint64_t freq = __atomic_load_n (&k70_log_frequency, __ATOMIC_ACQUIRE);
++	if (freq == 0u) freq = 19200000u;
++	return seconds * freq;
++}
++
++static void __attribute__((noreturn))
++k70_psci_reset_now (void)
++{
++#if defined(__aarch64__)
++	__asm__ volatile(
++		"movz x0, #0x0009\n\t"
++		"movk x0, #0x8400, lsl #16\n\t"
++		"mov x1, xzr\n\t"
++		"mov x2, xzr\n\t"
++		"mov x3, xzr\n\t"
++		"dsb sy\n\t"
++		"isb\n\t"
++		"smc #0\n\t"
++		::: "x0", "x1", "x2", "x3", "memory");
++#endif
++	for (;;) {
++		__asm__ volatile ("wfe" ::: "memory");
++	}
++}
++
++/* Only one CPU may write the emergency log. Other CPUs wait up to 30 seconds for it
++ * to reset; if it is stuck, they reset directly without touching UFS. */
++static void
++k70_claim_emergency (void)
++{
++	uint64_t start, wait_ticks;
++	if (__atomic_exchange_n (&k70_emergency_claim, 1u, __ATOMIC_ACQ_REL) == 0u) return;
++	start = k70_log_counter ();
++	wait_ticks = k70_seconds_ticks (30u);
++	while ((k70_log_counter () - start) < wait_ticks) {
++		__asm__ volatile ("yield" ::: "memory");
++	}
++	k70_psci_reset_now ();
 +}
 +
 +static void __attribute__((noreturn))
@@ -227,50 +345,85 @@
 +}
 +
 +/* Called from panic_trap_to_debugger (osfmk/kern/debug.c) and DebuggerWithContext before the
-+ * kernel can wait in the debugger. Formats fault registers, persists the log and resets. */
++ * kernel can wait in the debugger. Uses the saved exception frame when the panic came from a
++ * hardware exception; a software panic records lr=panic caller and marks fault regs unavailable. */
 +void
 +k70_panic_flush_hook (const char *message, unsigned long caller)
 +{
-+	uint64_t esr = 0, far = 0, elr = 0, spsr = 0;
-+	char line[480];
++	uint64_t snap[7] = { 0 };
++	uint64_t sp = 0, uptime = 0, hb_age = 0;
++	char line[768];
 +	unsigned int at = 0;
-+	if (__atomic_exchange_n (&k70_emergency_claim, 1u, __ATOMIC_ACQ_REL) != 0u) {
-+		for (;;) { __asm__ volatile ("wfe" ::: "memory"); }
-+	}
++	__asm__ volatile ("msr daifset, #15" ::: "memory");
++	k70_claim_emergency ();
++	k70_saved_state_snapshot (snap);
 +#if defined(__aarch64__)
-+	__asm__ volatile ("mrs %0, esr_el1" : "=r" (esr));
-+	__asm__ volatile ("mrs %0, far_el1" : "=r" (far));
-+	__asm__ volatile ("mrs %0, elr_el1" : "=r" (elr));
-+	__asm__ volatile ("mrs %0, spsr_el1" : "=r" (spsr));
++	__asm__ volatile ("mov %0, sp" : "=r" (sp));
 +#endif
++	{
++		uint64_t origin = __atomic_load_n (&k70_watchdog_origin, __ATOMIC_ACQUIRE);
++		uint64_t freq = __atomic_load_n (&k70_log_frequency, __ATOMIC_ACQUIRE);
++		uint64_t now = k70_log_counter ();
++		uint64_t hb = __atomic_load_n (&k70_log_heartbeat, __ATOMIC_ACQUIRE);
++		if (origin != 0u && freq != 0u && now > origin) uptime = (now - origin) / freq;
++		if (hb != 0u && freq != 0u && now > hb) hb_age = (now - hb) / freq;
++	}
 +	at = k70_append_str (line, 0, sizeof line, "CRIT: PANIC ");
 +	if (message != NULL) {
 +		const char *p = message;
-+		while (*p != 0 && *p != '\n' && at + 1u < sizeof line) line[at++] = *p++;
++		unsigned int limit = (unsigned int)sizeof line - 420u;
++		while (*p != 0 && *p != '\n' && at + 1u < limit) line[at++] = *p++;
 +		line[at] = 0;
 +	}
-+	at = k70_append_str (line, at, sizeof line, " | pc=");
-+	at = k70_append_hex (line, at, sizeof line, elr);
-+	at = k70_append_str (line, at, sizeof line, " lr=");
-+	at = k70_append_hex (line, at, sizeof line, caller);
-+	at = k70_append_str (line, at, sizeof line, " esr=");
-+	at = k70_append_hex (line, at, sizeof line, esr);
-+	at = k70_append_str (line, at, sizeof line, " far=");
-+	at = k70_append_hex (line, at, sizeof line, far);
-+	at = k70_append_str (line, at, sizeof line, " spsr=");
-+	at = k70_append_hex (line, at, sizeof line, spsr);
-+	k70_set_emergency_line (line);
++	at = k70_append_str (line, at, sizeof line, "\nK70FAULT");
++	if (snap[0] != 0u) {
++		at = k70_append_str (line, at, sizeof line, " src=fault_state pc=");
++		at = k70_append_hex (line, at, sizeof line, snap[1]);
++		at = k70_append_str (line, at, sizeof line, " lr=");
++		at = k70_append_hex (line, at, sizeof line, snap[2]);
++		at = k70_append_str (line, at, sizeof line, " sp=");
++		at = k70_append_hex (line, at, sizeof line, snap[3]);
++		at = k70_append_str (line, at, sizeof line, " cpsr=");
++		at = k70_append_hex (line, at, sizeof line, snap[4]);
++		at = k70_append_str (line, at, sizeof line, " esr=");
++		at = k70_append_hex (line, at, sizeof line, snap[5]);
++		at = k70_append_str (line, at, sizeof line, " far=");
++		at = k70_append_hex (line, at, sizeof line, snap[6]);
++	} else {
++		at = k70_append_str (line, at, sizeof line, " src=software_panic pc=unavailable lr=");
++		at = k70_append_hex (line, at, sizeof line, caller);
++		at = k70_append_str (line, at, sizeof line, " sp=");
++		at = k70_append_hex (line, at, sizeof line, sp);
++		at = k70_append_str (line, at, sizeof line, " esr=unavailable far=unavailable");
++	}
++	at = k70_append_str (line, at, sizeof line, " cpu=");
++	at = k70_append_dec (line, at, sizeof line, (uint64_t)cpu_number ());
++	at = k70_append_str (line, at, sizeof line, " thread=");
++	at = k70_append_hex (line, at, sizeof line, (uint64_t)(uintptr_t)current_thread ());
++	at = k70_append_str (line, at, sizeof line, " uptime=");
++	at = k70_append_dec (line, at, sizeof line, uptime);
++	at = k70_append_str (line, at, sizeof line, "s hb_age=");
++	at = k70_append_dec (line, at, sizeof line, hb_age);
++	at = k70_append_str (line, at, sizeof line, "s last=");
++	at = k70_append_str (line, at, sizeof line, g_state.last);
++	at = k70_append_str (line, at, sizeof line, " proc=");
++	at = k70_append_str (line, at, sizeof line, g_state.process);
++	k70_set_emergency_text (line, at);
 +	k70_emergency_flush_and_reset (K70_REBOOT_PANIC_FLUSH);
 +}
 +
 +static void __attribute__((noreturn))
 +k70_emergency_watchdog (uint32_t reason, uint64_t observed_secs, uint32_t limit_secs, const char *what)
 +{
-+	char line[192];
++	char line[512];
 +	unsigned int at = 0;
-+	if (__atomic_exchange_n (&k70_emergency_claim, 1u, __ATOMIC_ACQ_REL) != 0u) {
-+		for (;;) { __asm__ volatile ("wfe" ::: "memory"); }
-+	}
++	uint64_t origin, freq, heartbeat, current;
++	__asm__ volatile ("msr daifset, #15" ::: "memory");
++	k70_claim_emergency ();
++	origin = __atomic_load_n (&k70_watchdog_origin, __ATOMIC_ACQUIRE);
++	freq = __atomic_load_n (&k70_log_frequency, __ATOMIC_ACQUIRE);
++	heartbeat = __atomic_load_n (&k70_log_heartbeat, __ATOMIC_ACQUIRE);
++	current = k70_log_counter ();
 +	at = k70_append_str (line, 0, sizeof line, "CRIT: WATCHDOG ");
 +	at = k70_append_str (line, at, sizeof line, what);
 +	at = k70_append_str (line, at, sizeof line, " elapsed=");
@@ -278,7 +431,30 @@
 +	at = k70_append_str (line, at, sizeof line, "s limit=");
 +	at = k70_append_dec (line, at, sizeof line, limit_secs);
 +	at = k70_append_str (line, at, sizeof line, "s");
-+	k70_set_emergency_line (line);
++	at = k70_append_str (line, at, sizeof line, "\nK70WD origin=");
++	at = k70_append_hex (line, at, sizeof line, origin);
++	at = k70_append_str (line, at, sizeof line, " freq=");
++	at = k70_append_dec (line, at, sizeof line, freq);
++	at = k70_append_str (line, at, sizeof line, " counter=");
++	at = k70_append_hex (line, at, sizeof line, current);
++	at = k70_append_str (line, at, sizeof line, " heartbeat=");
++	at = k70_append_hex (line, at, sizeof line, heartbeat);
++	at = k70_append_str (line, at, sizeof line, " enabled=");
++	at = k70_append_dec (line, at, sizeof line, __atomic_load_n (&k70_watchdog_enabled, __ATOMIC_ACQUIRE));
++	at = k70_append_str (line, at, sizeof line, " irq_checks=");
++	at = k70_append_dec (line, at, sizeof line, __atomic_load_n (&k70_watchdog_irq_checks, __ATOMIC_ACQUIRE));
++	at = k70_append_str (line, at, sizeof line, " irq_entries=");
++	at = k70_append_dec (line, at, sizeof line, g_state.irqs);
++	at = k70_append_str (line, at, sizeof line, " writer_loops=");
++	at = k70_append_dec (line, at, sizeof line, __atomic_load_n (&k70_writer_loops, __ATOMIC_ACQUIRE));
++	at = k70_append_str (line, at, sizeof line, " last_progress=");
++	at = k70_append_dec (line, at, sizeof line, k70_log_elapsed_secs);
++	at = k70_append_str (line, at, sizeof line, "s uptime=");
++	at = k70_append_dec (line, at, sizeof line, origin != 0u && freq != 0u && current > origin ? (current - origin) / freq : 0u);
++	at = k70_append_str (line, at, sizeof line, "s stall=");
++	at = k70_append_dec (line, at, sizeof line, observed_secs);
++	at = k70_append_str (line, at, sizeof line, "s");
++	k70_set_emergency_text (line, at);
 +	k70_emergency_flush_and_reset (reason);
 +}
 +
@@ -290,14 +466,16 @@
 +	uint64_t origin, freq, now, next, heartbeat;
 +	uint32_t auto_reboot_max;
 +	uint64_t stall_secs, uptime_secs;
-+	if (auto_reboot_secs == 0u) return;
++	if (auto_reboot_secs == 0u || __atomic_load_n (&k70_watchdog_enabled, __ATOMIC_ACQUIRE) == 0u) return;
 +	origin = __atomic_load_n (&k70_watchdog_origin, __ATOMIC_ACQUIRE);
 +	freq = __atomic_load_n (&k70_log_frequency, __ATOMIC_ACQUIRE);
 +	if (origin == 0u || freq == 0u) return;
 +	now = k70_log_counter ();
-+	next = __atomic_load_n (&k70_watchdog_next, __ATOMIC_RELAXED);
-+	if (now < next) return;
-+	__atomic_store_n (&k70_watchdog_next, now + freq, __ATOMIC_RELAXED);
++	if (now == 0u) return;
++	next = __atomic_load_n (&k70_watchdog_next, __ATOMIC_ACQUIRE);
++	if (next != 0u && now < next) return;
++	__atomic_store_n (&k70_watchdog_next, now + freq, __ATOMIC_RELEASE);
++	__atomic_add_fetch (&k70_watchdog_irq_checks, 1u, __ATOMIC_RELAXED);
 +	heartbeat = __atomic_load_n (&k70_log_heartbeat, __ATOMIC_ACQUIRE);
 +	if (heartbeat == 0u) heartbeat = origin;
 +	stall_secs = (now > heartbeat ? now - heartbeat : 0u) / freq;
@@ -314,48 +492,106 @@
  static void
  k70_log_writer (void *argument, wait_result_t result)
  {
-@@ -1063,8 +1268,12 @@
+@@ -1063,19 +1420,34 @@
  	uint64_t last_reads = 0;
  	int seen = 0;
  	(void)argument; (void)result;
 -	k70_log_boot_id = k70_log_counter ();
 -	k70_log_frequency = k70_log_counter_freq ();
-+	if (k70_log_boot_id == 0u) {
-+		k70_log_boot_id = k70_log_counter ();
-+		k70_log_frequency = k70_log_counter_freq ();
-+		__atomic_store_n (&k70_watchdog_origin, k70_log_boot_id, __ATOMIC_RELEASE);
-+	}
-+	__atomic_store_n (&k70_log_heartbeat, k70_log_counter (), __ATOMIC_RELEASE);
- 	if (PE_parse_boot_argn ("auto-reboot", &auto_reboot_secs, sizeof (auto_reboot_secs)) &&
- 	    auto_reboot_secs > 0u && auto_reboot_secs < 10u) {
- 		auto_reboot_secs = 10u;
-@@ -1073,9 +1282,10 @@
- 	    auto_reboot_max_secs == 0u) && auto_reboot_secs > 0u) {
- 		auto_reboot_max_secs = 180u;
+-	if (PE_parse_boot_argn ("auto-reboot", &auto_reboot_secs, sizeof (auto_reboot_secs)) &&
+-	    auto_reboot_secs > 0u && auto_reboot_secs < 10u) {
+-		auto_reboot_secs = 10u;
+-	}
+-	if ((!PE_parse_boot_argn ("auto-reboot-max", &auto_reboot_max_secs, sizeof (auto_reboot_max_secs)) ||
+-	    auto_reboot_max_secs == 0u) && auto_reboot_secs > 0u) {
+-		auto_reboot_max_secs = 180u;
++	auto_reboot_secs = __atomic_load_n (&k70_log_auto_reboot_secs, __ATOMIC_ACQUIRE);
++	auto_reboot_max_secs = __atomic_load_n (&k70_log_auto_reboot_max_secs, __ATOMIC_ACQUIRE);
++	{
++		char init_line[160];
++		unsigned int at = 0;
++		at = k70_append_str (init_line, 0, sizeof init_line, "WATCHDOG_INIT origin=");
++		at = k70_append_hex (init_line, at, sizeof init_line, k70_log_boot_id);
++		at = k70_append_str (init_line, at, sizeof init_line, " frequency=");
++		at = k70_append_dec (init_line, at, sizeof init_line, k70_log_frequency);
++		at = k70_append_str (init_line, at, sizeof init_line, " current_counter=");
++		at = k70_append_hex (init_line, at, sizeof init_line, k70_log_counter ());
++		at = k70_append_str (init_line, at, sizeof init_line, " heartbeat=");
++		at = k70_append_hex (init_line, at, sizeof init_line, __atomic_load_n (&k70_log_heartbeat, __ATOMIC_ACQUIRE));
++		at = k70_append_str (init_line, at, sizeof init_line, " watchdog_enabled=");
++		at = k70_append_dec (init_line, at, sizeof init_line, __atomic_load_n (&k70_watchdog_enabled, __ATOMIC_ACQUIRE));
++		k70_text_line (init_line, 150);
  	}
 -	k70_log_auto_reboot_secs = auto_reboot_secs;
 -	k70_log_auto_reboot_max_secs = auto_reboot_max_secs;
-+	__atomic_store_n (&k70_log_auto_reboot_secs, auto_reboot_secs, __ATOMIC_RELEASE);
-+	__atomic_store_n (&k70_log_auto_reboot_max_secs, auto_reboot_max_secs, __ATOMIC_RELEASE);
  	for (;;) {
++		uint64_t loops;
++		if (k70_test_writer_stall_secs > 0u && elapsed_secs >= k70_test_writer_stall_secs) {
++			for (;;) IOSleep (1000);
++		}
++		if (k70_test_panic_secs > 0u && elapsed_secs >= k70_test_panic_secs) {
++			extern void panic (const char *, ...);
++			panic ("K70 TEST PANIC elapsed=%u", elapsed_secs);
++		}
++		loops = __atomic_add_fetch (&k70_writer_loops, 1u, __ATOMIC_RELAXED);
 +		__atomic_store_n (&k70_log_heartbeat, k70_log_counter (), __ATOMIC_RELEASE);
  		if (!k70_log_opened) {
  			const char *why = "";
  			if (native_ufs_log_open (&first, &blocks, &why) && blocks >= K70_LOG_TEXT_BLOCKS + 1) k70_log_opened = 1;
-@@ -1123,6 +1333,12 @@
+@@ -1098,6 +1470,25 @@
+ 			elapsed_secs++;
+ 			k70_log_idle_secs = idle_secs;
+ 			k70_log_elapsed_secs = elapsed_secs;
++			if ((loops % 10u) == 0u && __atomic_load_n (&k70_watchdog_enabled, __ATOMIC_ACQUIRE) != 0u) {
++				char diag[160];
++				unsigned int at = 0;
++				uint64_t origin = __atomic_load_n (&k70_watchdog_origin, __ATOMIC_ACQUIRE);
++				uint64_t freq = __atomic_load_n (&k70_log_frequency, __ATOMIC_ACQUIRE);
++				uint64_t hb = __atomic_load_n (&k70_log_heartbeat, __ATOMIC_ACQUIRE);
++				uint64_t now = k70_log_counter ();
++				at = k70_append_str (diag, 0, sizeof diag, "WATCHDOG uptime=");
++				at = k70_append_dec (diag, at, sizeof diag, origin != 0u && freq != 0u && now > origin ? (now - origin) / freq : 0u);
++				at = k70_append_str (diag, at, sizeof diag, "s hb_age=");
++				at = k70_append_dec (diag, at, sizeof diag, hb != 0u && freq != 0u && now > hb ? (now - hb) / freq : 0u);
++				at = k70_append_str (diag, at, sizeof diag, "s irq_checks=");
++				at = k70_append_dec (diag, at, sizeof diag, __atomic_load_n (&k70_watchdog_irq_checks, __ATOMIC_ACQUIRE));
++				at = k70_append_str (diag, at, sizeof diag, " irq_entries=");
++				at = k70_append_dec (diag, at, sizeof diag, g_state.irqs);
++				at = k70_append_str (diag, at, sizeof diag, " writer_loops=");
++				at = k70_append_dec (diag, at, sizeof diag, loops);
++				k70_text_line (diag, 150);
++			}
+ 			if (head != k70_log_last_head || panel != k70_log_last_panel) {
+ 				k70_log_write_snapshot (head, panel);
+ 			}
+@@ -1122,7 +1513,26 @@
+ k70_log_start_writer (void)
  {
  	thread_t thread;
++	uint32_t auto_reboot_secs = 0, auto_reboot_max_secs = 0;
  	if (__atomic_exchange_n (&k70_log_started, 1u, __ATOMIC_ACQ_REL)) return;
-+	if (k70_log_boot_id == 0u) {
-+		k70_log_boot_id = k70_log_counter ();
-+		k70_log_frequency = k70_log_counter_freq ();
-+		__atomic_store_n (&k70_watchdog_origin, k70_log_boot_id, __ATOMIC_RELEASE);
-+		__atomic_store_n (&k70_log_heartbeat, k70_log_boot_id, __ATOMIC_RELEASE);
++	if (PE_parse_boot_argn ("auto-reboot", &auto_reboot_secs, sizeof (auto_reboot_secs)) &&
++	    auto_reboot_secs > 0u && auto_reboot_secs < 10u) {
++		auto_reboot_secs = 10u;
 +	}
++	if ((!PE_parse_boot_argn ("auto-reboot-max", &auto_reboot_max_secs, sizeof (auto_reboot_max_secs)) ||
++	    auto_reboot_max_secs == 0u) && auto_reboot_secs > 0u) {
++		auto_reboot_max_secs = 180u;
++	}
++	__atomic_store_n (&k70_log_auto_reboot_secs, auto_reboot_secs, __ATOMIC_RELEASE);
++	__atomic_store_n (&k70_log_auto_reboot_max_secs, auto_reboot_max_secs, __ATOMIC_RELEASE);
++	(void)PE_parse_boot_argn ("k70-test-panic", &k70_test_panic_secs, sizeof (k70_test_panic_secs));
++	(void)PE_parse_boot_argn ("k70-writer-stall", &k70_test_writer_stall_secs, sizeof (k70_test_writer_stall_secs));
++	k70_log_boot_id = k70_log_counter ();
++	k70_log_frequency = k70_log_counter_freq ();
++	__atomic_store_n (&k70_watchdog_origin, k70_log_boot_id, __ATOMIC_RELEASE);
++	__atomic_store_n (&k70_log_heartbeat, k70_log_boot_id, __ATOMIC_RELEASE);
++	__atomic_store_n (&k70_watchdog_enabled,
++	    (auto_reboot_secs > 0u && k70_log_boot_id != 0u && k70_log_frequency != 0u) ? 1u : 0u, __ATOMIC_RELEASE);
  	if (kernel_thread_start (k70_log_writer, 0, &thread) == KERN_SUCCESS) thread_deallocate (thread);
  }
  
-@@ -1245,6 +1461,7 @@
+@@ -1245,6 +1655,7 @@
  void k70_formal_after_vm(void);
  void k70_formal_restore_vbar(void);
  void k70_formal_cpu_summary(void);
@@ -399,7 +635,37 @@
  
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -3094,6 +3094,7 @@
+@@ -142,6 +142,7 @@
+ _Static_assert(ARM64_KDBG_CODE_GUEST <= UINT16_MAX, "arm64 KDBG trace codes out of range");
+ 
+ void panic_with_thread_kernel_state(const char *msg, arm_saved_state_t *ss) __abortlike;
++void k70_saved_state_snapshot(uint64_t *out);
+ 
+ void sleh_synchronous_sp1(arm_context_t *, uint64_t, vm_offset_t) __abortlike;
+ void sleh_synchronous(arm_context_t *, uint64_t, vm_offset_t, bool);
+@@ -680,6 +681,21 @@
+ }
+ 
+ void
++k70_saved_state_snapshot(uint64_t *out)
++{
++	arm_saved_state64_t *state = original_faulting_state;
++	for (int index = 0; index < 7; index++) out[index] = 0;
++	if (state == NULL) return;
++	out[0] = 1u;
++	out[1] = state->pc;
++	out[2] = state->lr;
++	out[3] = state->sp;
++	out[4] = state->cpsr;
++	out[5] = state->esr;
++	out[6] = state->far;
++}
++
++void
+ sleh_synchronous_sp1(arm_context_t *context, uint64_t esr, vm_offset_t far __unused)
+ {
+ 	esr_exception_class_t  class = ESR_EC(esr);
+@@ -3094,6 +3110,7 @@
  #endif /* FIQ_PMI */
  
  	sleh_interrupt_handler_prologue(state, type);
