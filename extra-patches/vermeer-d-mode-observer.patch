@@ -25,7 +25,14 @@
  #define K70_REBOOT_NONE 0u
  #define K70_REBOOT_PID1_FATAL 1u
  #define K70_REBOOT_IDLE 2u
-@@ -947,6 +952,20 @@
+@@ -941,12 +946,27 @@
+ static volatile uint64_t k70_watchdog_irq_checks;
+ static volatile uint64_t k70_writer_loops;
+ static uint32_t k70_emergency_claim;
++static volatile uint32_t k70_log_snapshot_busy;
+ static char k70_emergency_text[1024];
+ static volatile uint32_t k70_emergency_text_len;
+ static uint32_t k70_test_panic_secs;
  static uint32_t k70_test_writer_stall_secs;
  static uint8_t k70_emergency_text_block[K70_LOG_TEXT_BLOCKS * 4096] __attribute__((aligned(4096)));
  static uint8_t k70_emergency_header_block[4096] __attribute__((aligned(4096)));
@@ -46,7 +53,7 @@
  
  static uint64_t
  k70_log_counter (void)
-@@ -973,6 +992,151 @@
+@@ -973,6 +993,143 @@
  	return value ? value : 19200000u;
  }
  
@@ -118,18 +125,10 @@
 +k70_progress_process_hook (int pid, const char *name, const char *stage)
 +{
 +	uint64_t h, daif;
-+	char num[16];
-+	uint32_t v = (uint32_t)pid, n = 0, i;
++	(void)pid; /* a restarted service with the same name/stage is not new progress */
 +	if (name == NULL && stage == NULL) return;
 +	if (__atomic_load_n (&k70_policy_mode_cache, __ATOMIC_ACQUIRE) != K70_POLICY_MODE_D) return;
-+	if (v == 0u) num[n++] = '0';
-+	while (v != 0u && n < sizeof num) { num[n++] = (char)('0' + (v % 10u)); v /= 10u; }
 +	h = k70_hash_text (UINT64_C(14695981039346656037), "P:");
-+	for (i = n; i > 0u; i--) {
-+		h ^= (uint8_t)num[i - 1u];
-+		h *= UINT64_C(1099511628211);
-+	}
-+	h = k70_hash_text (h, "|");
 +	h = k70_hash_text (h, name != NULL ? name : "");
 +	h = k70_hash_text (h, "|");
 +	h = k70_hash_text (h, stage != NULL ? stage : "");
@@ -198,7 +197,7 @@
  static void
  k70_log_copy_string (uint8_t *destination, const char *source)
  {
-@@ -1082,11 +1246,61 @@
+@@ -1082,18 +1239,84 @@
  		k70_log_put_u64 (header_block, K70_LOG_WD_OFFSET + 64u, current);
  		k70_log_put_u64 (header_block, K70_LOG_WD_OFFSET + 72u, g_state.irqs);
  	}
@@ -257,10 +256,48 @@
  		}
 +	} else {
 +		k70_policy_snapshot_result (&k70_policy_state, k70_log_counter (), 0u);
++	}
++}
++
++/* Normal snapshots must not race an emergency fault record. The emergency path claims
++ * first, waits briefly for an in-flight normal snapshot, then owns the UFS window. */
++static uint32_t
++k70_log_claim_snapshot (void)
++{
++	if (__atomic_load_n (&k70_emergency_claim, __ATOMIC_ACQUIRE) != 0u) return 0u;
++	if (__atomic_exchange_n (&k70_log_snapshot_busy, 1u, __ATOMIC_ACQ_REL) != 0u) return 0u;
++	if (__atomic_load_n (&k70_emergency_claim, __ATOMIC_ACQUIRE) != 0u) {
++		__atomic_store_n (&k70_log_snapshot_busy, 0u, __ATOMIC_RELEASE);
++		return 0u;
  	}
++	return 1u;
  }
  
-@@ -1268,14 +1482,25 @@
+ static void
+ k70_log_write_snapshot (uint32_t head, uint32_t panel)
+ {
++	if (!k70_log_claim_snapshot ()) return;
+ 	k70_log_write_snapshot_buffers (head, panel, k70_log_header_block, k70_log_text_block);
++	__atomic_store_n (&k70_log_snapshot_busy, 0u, __ATOMIC_RELEASE);
+ }
+ 
+ /* K70 (SM8550) EL1 reset back to the default slot. It only asks for a normal PSCI
+@@ -1254,6 +1477,14 @@
+ 	const char *why = "";
+ 	__asm__ volatile ("msr daifset, #15" ::: "memory");
+ 	__atomic_store_n (&k70_reboot_reason, reason, __ATOMIC_RELEASE);
++	{
++		uint64_t wait_start = k70_log_counter ();
++		uint64_t wait_ticks = k70_seconds_ticks (2u);
++		while (__atomic_load_n (&k70_log_snapshot_busy, __ATOMIC_ACQUIRE) != 0u &&
++		       (k70_log_counter () - wait_start) < wait_ticks) {
++			__asm__ volatile ("yield" ::: "memory");
++		}
++	}
+ 	if (!native_ufs_log_panic ()) {
+ 		(void)native_ufs_log_open (&first, &blocks, &why);
+ 	}
+@@ -1268,14 +1499,25 @@
  /* Called from panic_trap_to_debugger (osfmk/kern/debug.c) and DebuggerWithContext before the
   * kernel can wait in the debugger. Uses the saved exception frame when the panic came from a
   * hardware exception; a software panic records lr=panic caller and marks fault regs unavailable. */
@@ -288,7 +325,7 @@
  	k70_claim_emergency ();
  	k70_saved_state_snapshot (snap);
  #if defined(__aarch64__)
-@@ -1379,34 +1604,99 @@
+@@ -1379,34 +1621,99 @@
  	k70_emergency_flush_and_reset (reason);
  }
  
@@ -407,7 +444,7 @@
  	}
  }
  
-@@ -1414,16 +1704,13 @@
+@@ -1414,16 +1721,13 @@
  k70_log_writer (void *argument, wait_result_t result)
  {
  	uint64_t first = 0, blocks = 0;
@@ -425,7 +462,7 @@
  		unsigned int at = 0;
  		at = k70_append_str (init_line, 0, sizeof init_line, "WATCHDOG_INIT origin=");
  		at = k70_append_hex (init_line, at, sizeof init_line, k70_log_boot_id);
-@@ -1435,10 +1722,19 @@
+@@ -1435,10 +1739,22 @@
  		at = k70_append_hex (init_line, at, sizeof init_line, __atomic_load_n (&k70_log_heartbeat, __ATOMIC_ACQUIRE));
  		at = k70_append_str (init_line, at, sizeof init_line, " watchdog_enabled=");
  		at = k70_append_dec (init_line, at, sizeof init_line, __atomic_load_n (&k70_watchdog_enabled, __ATOMIC_ACQUIRE));
@@ -443,10 +480,13 @@
 +		struct k70_policy_result pres;
 +		uint32_t actions;
 +		uint32_t mode;
++		if (__atomic_load_n (&k70_emergency_claim, __ATOMIC_ACQUIRE) != 0u) {
++			for (;;) IOSleep (1000);
++		}
  		if (k70_test_writer_stall_secs > 0u && elapsed_secs >= k70_test_writer_stall_secs) {
  			for (;;) IOSleep (1000);
  		}
-@@ -1451,6 +1747,7 @@
+@@ -1451,6 +1767,7 @@
  			const char *why = "";
  			if (native_ufs_log_open (&first, &blocks, &why) && blocks >= K70_LOG_TEXT_BLOCKS + 1) k70_log_opened = 1;
  		}
@@ -454,7 +494,7 @@
  		if (k70_log_opened) {
  			uint32_t head = __atomic_load_n (&k70_text_head, __ATOMIC_ACQUIRE);
  			uint32_t panel = k70_log_panel_sum ();
-@@ -1491,17 +1788,24 @@
+@@ -1491,17 +1808,24 @@
  			if (head != k70_log_last_head || panel != k70_log_last_panel) {
  				k70_log_write_snapshot (head, panel);
  			}
@@ -490,7 +530,7 @@
  			}
  		}
  		IOSleep (1000);
-@@ -1513,25 +1817,52 @@
+@@ -1513,25 +1837,52 @@
  {
  	thread_t thread;
  	uint32_t auto_reboot_secs = 0, auto_reboot_max_secs = 0;
@@ -554,7 +594,7 @@
  	if (kernel_thread_start (k70_log_writer, 0, &thread) == KERN_SUCCESS) thread_deallocate (thread);
  }
  
-@@ -1565,6 +1896,7 @@
+@@ -1565,6 +1916,7 @@
  }
  void boot_progress_stage(const char *s) {
      if (s != NULL) k70_text_line(s, BP_MAX_COLS);
@@ -562,7 +602,7 @@
      if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
      bp_impl_stage(s);
      __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
-@@ -1580,6 +1912,7 @@
+@@ -1580,6 +1932,7 @@
      __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
  }
  void boot_progress_process_stage(int pid, const char *name, const char *stage) {
@@ -570,7 +610,7 @@
      if (__atomic_test_and_set(&k70_observer_busy, __ATOMIC_ACQUIRE)) { extern void k70_log_drop(void); k70_log_drop(); return; }
      bp_impl_process_stage(pid,name,stage);
      __atomic_clear(&k70_observer_busy, __ATOMIC_RELEASE);
-@@ -1654,7 +1987,7 @@
+@@ -1654,7 +2007,7 @@
  void k70_formal_after_vm(void);
  void k70_formal_restore_vbar(void);
  void k70_formal_cpu_summary(void);
@@ -613,7 +653,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/pexpert/arm/k70_policy.h
-@@ -0,0 +1,542 @@
+@@ -0,0 +1,549 @@
 +/* Pure K70 reboot/observation policy. Shared by the kernel diagnostic observer and
 + * host-side regression tests; no kernel or libc dependencies. */
 +#ifndef K70_POLICY_H
@@ -996,7 +1036,11 @@ index 0000000..1111111
 +		return;
 +	}
 +	if (!k70_policy_validate_timer(p, now, &code)) {
-+		k70_policy_mark_timer_invalid(p, code, out);
++		/* IRQ only records the invalid state; the writer emits the durable event once. */
++		k70_policy_mark_timer_invalid(p, code, source == K70_POLICY_SRC_WRITER ? out : 0);
++		if (source == K70_POLICY_SRC_IRQ) {
++			out->timer_invalid = 1u;
++		}
 +		return;
 +	}
 +	uptime_ticks = now - p->origin_ticks;
@@ -1052,7 +1096,10 @@ index 0000000..1111111
 +	if (!k70_policy_secs_to_ticks(p->hb_warn_secs, p->frequency, &hb_thr_ticks) ||
 +	    !k70_policy_secs_to_ticks(p->progress_warn_secs, p->frequency, &prog_thr_ticks) ||
 +	    !k70_policy_secs_to_ticks(p->observe_secs, p->frequency, &obs_thr_ticks)) {
-+		k70_policy_mark_timer_invalid(p, 16u, out);
++		k70_policy_mark_timer_invalid(p, 16u, source == K70_POLICY_SRC_WRITER ? out : 0);
++		if (source == K70_POLICY_SRC_IRQ) {
++			out->timer_invalid = 1u;
++		}
 +		return;
 +	}
 +	out->uptime_secs = uptime_secs;
