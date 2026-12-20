@@ -1,0 +1,372 @@
+--- a/pexpert/arm/k70_formal_diag.c
++++ b/pexpert/arm/k70_formal_diag.c
+@@ -960,6 +960,8 @@
+ 	.config_error = 99u,
+ 	.flags = K70_PFLAG_CONFIG_ERROR,
+ };
++/* Parsed once from raw boot args: 0 off, 1 explicitly requested, 2 invalid. */
++static uint32_t k70_com_boot_mode;
+ static volatile uint32_t k70_policy_busy;
+ static volatile uint32_t k70_policy_mode_cache = K70_POLICY_MODE_ERROR;
+ static uint64_t k70_progress_seen_stage[64];
+@@ -1496,6 +1498,34 @@
+ 	k70_auto_reboot_now ();
+ }
+ 
++/* No-reset policy: persist one emergency snapshot and return to the platform panic/debug
++ * path. Never waits for another CPU, never calls the PSCI reset fallback. */
++static void
++k70_emergency_snapshot_no_reset (uint32_t reason)
++{
++	uint64_t first = 0, blocks = 0, now;
++	const char *why = "";
++	__asm__ volatile ("msr daifset, #15" ::: "memory");
++	__atomic_store_n (&k70_reboot_reason, reason, __ATOMIC_RELEASE);
++	{
++		uint64_t wait_start = k70_log_counter ();
++		uint64_t wait_ticks = k70_seconds_ticks (2u);
++		while (__atomic_load_n (&k70_log_snapshot_busy, __ATOMIC_ACQUIRE) != 0u &&
++		    (k70_log_counter () - wait_start) < wait_ticks) {
++			__asm__ volatile ("yield" ::: "memory");
++		}
++	}
++	if (!native_ufs_log_panic ()) {
++		(void)native_ufs_log_open (&first, &blocks, &why);
++	}
++	now = k70_log_counter ();
++	if (k70_log_boot_id != 0u && k70_log_frequency != 0u && now > k70_log_boot_id) {
++		k70_log_elapsed_secs = (uint32_t)((now - k70_log_boot_id) / k70_log_frequency);
++	}
++	k70_log_write_snapshot_buffers (__atomic_load_n (&k70_text_head, __ATOMIC_ACQUIRE),
++	    k70_log_panel_sum (), k70_emergency_header_block, k70_emergency_text_block);
++}
++
+ /* Called from panic_trap_to_debugger (osfmk/kern/debug.c) and DebuggerWithContext before the
+  * kernel can wait in the debugger. Uses the saved exception frame when the panic came from a
+  * hardware exception; a software panic records lr=panic caller and marks fault regs unavailable. */
+@@ -1506,19 +1536,29 @@
+ 	uint64_t sp = 0, uptime = 0, hb_age = 0;
+ 	char line[768];
+ 	unsigned int at = 0;
+-	if (!is_panic && __atomic_load_n (&k70_policy_mode_cache, __ATOMIC_ACQUIRE) == K70_POLICY_MODE_D) {
++	uint32_t reset_allowed = k70_policy_reset_enabled (&k70_policy_state);
++	if (!is_panic && !reset_allowed) {
+ 		__atomic_add_fetch (&k70_debugger_events, 1u, __ATOMIC_RELAXED);
+ 		return;
+ 	}
+ 	__asm__ volatile ("msr daifset, #15" ::: "memory");
+-	if (__atomic_exchange_n (&k70_policy_state.flags, k70_policy_state.flags | K70_PFLAG_PANIC_CLAIMED, __ATOMIC_ACQ_REL) & K70_PFLAG_PANIC_CLAIMED) {
+-		/* Keep the earliest panic context; emergency claim below arbitrates the log writer. */
++	if (reset_allowed) {
++		if (__atomic_exchange_n (&k70_policy_state.flags, k70_policy_state.flags | K70_PFLAG_PANIC_CLAIMED, __ATOMIC_ACQ_REL) & K70_PFLAG_PANIC_CLAIMED) {
++			/* Keep the earliest panic context; emergency claim below arbitrates the log writer. */
++		} else {
++			__atomic_store_n (&k70_policy_state.last_reason, K70_DECISION_PANIC, __ATOMIC_RELEASE);
++			__atomic_add_fetch (&k70_policy_state.reset_calls, 1u, __ATOMIC_RELAXED);
++			__atomic_add_fetch (&k70_policy_state.snapshot_requests, 1u, __ATOMIC_RELAXED);
++		}
++		k70_claim_emergency ();
+ 	} else {
++		if (__atomic_exchange_n (&k70_policy_state.flags, k70_policy_state.flags | K70_PFLAG_PANIC_CLAIMED, __ATOMIC_ACQ_REL) & K70_PFLAG_PANIC_CLAIMED) {
++			return;
++		}
+ 		__atomic_store_n (&k70_policy_state.last_reason, K70_DECISION_PANIC, __ATOMIC_RELEASE);
+-		__atomic_add_fetch (&k70_policy_state.reset_calls, 1u, __ATOMIC_RELAXED);
+ 		__atomic_add_fetch (&k70_policy_state.snapshot_requests, 1u, __ATOMIC_RELAXED);
++		__atomic_store_n (&k70_emergency_claim, 1u, __ATOMIC_RELEASE);
+ 	}
+-	k70_claim_emergency ();
+ 	k70_saved_state_snapshot (snap);
+ #if defined(__aarch64__)
+ 	__asm__ volatile ("mov %0, sp" : "=r" (sp));
+@@ -1572,6 +1612,10 @@
+ 	at = k70_append_str (line, at, sizeof line, " proc=");
+ 	at = k70_append_str (line, at, sizeof line, g_state.process);
+ 	k70_set_emergency_text (line, at);
++	if (!reset_allowed) {
++		k70_emergency_snapshot_no_reset (K70_REBOOT_PANIC_FLUSH);
++		return;
++	}
+ 	k70_emergency_flush_and_reset (K70_REBOOT_PANIC_FLUSH);
+ }
+ 
+@@ -1841,7 +1885,9 @@
+ 	thread_t thread;
+ 	uint32_t auto_reboot_secs = 0, auto_reboot_max_secs = 0;
+ 	uint32_t has_k70d, k70d_value = 0, has_auto, has_max, has_inject;
+-	uint32_t mode = K70_POLICY_MODE_LEGACY, config_error = 0;
++	uint32_t has_reset_test = 0, reset_test_value = 0;
++	uint32_t has_usb = 0, usb_value = 0;
++	uint32_t mode = K70_POLICY_MODE_SAFE, config_error = 0;
+ 	uint64_t now_ticks;
+ 	if (__atomic_exchange_n (&k70_log_started, 1u, __ATOMIC_ACQ_REL)) return;
+ 	has_k70d = k70_boot_arg_lookup ("k70d", NULL, 0);
+@@ -1854,19 +1900,43 @@
+ 	has_max = k70_boot_arg_lookup ("auto-reboot-max", NULL, 0) != 0u;
+ 	has_inject = k70_boot_arg_lookup ("k70-test-panic", NULL, 0) != 0u ||
+ 	    k70_boot_arg_lookup ("k70-writer-stall", NULL, 0) != 0u;
+-	(void)k70_policy_config_check (has_k70d != 0u, k70d_value, has_auto, has_max, has_inject, &mode, &config_error);
++	if (k70_boot_arg_lookup ("k70-reset-test", NULL, 0) != 0u) {
++		char raw[8];
++		has_reset_test = 1u;
++		(void)k70_boot_arg_lookup ("k70-reset-test", raw, sizeof raw);
++		reset_test_value = (raw[0] == '1' && raw[1] == 0) ? 1u : 2u;
++	}
++	if (k70_boot_arg_lookup ("vermeer_usb", NULL, 0) != 0u) {
++		char raw[8];
++		has_usb = 1u;
++		(void)k70_boot_arg_lookup ("vermeer_usb", raw, sizeof raw);
++		if (raw[0] == '1' && raw[1] == 0) usb_value = 1u;
++		else if (raw[0] == '0' && raw[1] == 0) usb_value = 0u;
++		else usb_value = 2u;
++		k70_com_boot_mode = (usb_value == 1u) ? 1u : (usb_value == 0u ? 0u : 2u);
++	} else {
++		k70_com_boot_mode = 0u;
++	}
++	(void)k70_policy_config_check (has_k70d != 0u, k70d_value, has_auto, has_max, has_inject,
++	    has_reset_test, reset_test_value, has_usb, usb_value, &mode, &config_error);
+ 	if (mode == K70_POLICY_MODE_LEGACY) {
+ 		if (PE_parse_boot_argn ("auto-reboot", &auto_reboot_secs, sizeof (auto_reboot_secs)) &&
+ 		    auto_reboot_secs > 0u && auto_reboot_secs < 10u) {
+ 			auto_reboot_secs = 10u;
+ 		}
+-		if ((!PE_parse_boot_argn ("auto-reboot-max", &auto_reboot_max_secs, sizeof (auto_reboot_max_secs)) ||
+-		    auto_reboot_max_secs == 0u) && auto_reboot_secs > 0u) {
+-			auto_reboot_max_secs = 180u;
++		if (auto_reboot_secs == 0u) {
++			mode = K70_POLICY_MODE_ERROR;
++			config_error = K70_CFG_ERR_LEGACY_UNARMED;
++		} else {
++			if ((!PE_parse_boot_argn ("auto-reboot-max", &auto_reboot_max_secs, sizeof (auto_reboot_max_secs)) ||
++			    auto_reboot_max_secs == 0u) && auto_reboot_secs > 0u) {
++				auto_reboot_max_secs = 180u;
++			}
++			(void)PE_parse_boot_argn ("k70-test-panic", &k70_test_panic_secs, sizeof (k70_test_panic_secs));
++			(void)PE_parse_boot_argn ("k70-writer-stall", &k70_test_writer_stall_secs, sizeof (k70_test_writer_stall_secs));
+ 		}
+-		(void)PE_parse_boot_argn ("k70-test-panic", &k70_test_panic_secs, sizeof (k70_test_panic_secs));
+-		(void)PE_parse_boot_argn ("k70-writer-stall", &k70_test_writer_stall_secs, sizeof (k70_test_writer_stall_secs));
+-	} else {
++	}
++	if (mode != K70_POLICY_MODE_LEGACY) {
+ 		auto_reboot_secs = 0;
+ 		auto_reboot_max_secs = 0;
+ 		k70_test_panic_secs = 0;
+--- a/pexpert/arm/k70_policy.h
++++ b/pexpert/arm/k70_policy.h
+@@ -5,9 +5,16 @@
+ 
+ #include <stdint.h>
+ 
+-#define K70_POLICY_MODE_LEGACY 0u
+-#define K70_POLICY_MODE_D      1u
++#define K70_POLICY_MODE_LEGACY 0u /* explicit historical reset-test entry only */
++#define K70_POLICY_MODE_D      1u /* explicit k70d=1 observation */
+ #define K70_POLICY_MODE_ERROR  2u
++#define K70_POLICY_MODE_SAFE   3u /* default: observe, no project-initiated reset */
++
++#define K70_CFG_ERR_K70D_VALUE      1u
++#define K70_CFG_ERR_K70D_CONFLICT   2u
++#define K70_CFG_ERR_LEGACY_UNARMED  3u
++#define K70_CFG_ERR_RESET_TEST_VAL  4u
++#define K70_CFG_ERR_USB_VALUE       5u
+ 
+ #define K70_POLICY_SRC_WRITER 0u
+ #define K70_POLICY_SRC_IRQ    1u
+@@ -40,6 +47,7 @@
+ #define K70_PFLAG_PANIC_CLAIMED     (1u << 8)
+ #define K70_PFLAG_TIMER_REPORTED    (1u << 9)
+ #define K70_PFLAG_CONFIG_REPORTED   (1u << 10)
++#define K70_PFLAG_PID1_CLAIMED      (1u << 11)
+ 
+ #define K70_EV_HB                   (1u << 0)
+ #define K70_EV_PROGRESS             (1u << 1)
+@@ -110,7 +118,7 @@
+ static uint32_t
+ k70_policy_monitoring_enabled(const struct k70_policy *p)
+ {
+-	if (p->mode == K70_POLICY_MODE_D) {
++	if (p->mode == K70_POLICY_MODE_SAFE || p->mode == K70_POLICY_MODE_D) {
+ 		return 1u;
+ 	}
+ 	if (p->mode == K70_POLICY_MODE_LEGACY) {
+@@ -125,7 +133,14 @@
+ 	if (p->mode == K70_POLICY_MODE_LEGACY) {
+ 		return p->auto_reboot_secs > 0u ? 1u : 0u;
+ 	}
+-	return 0u; /* D and error modes never use timed resets */
++	return 0u; /* SAFE, D and error modes never use timed resets */
++}
++
++/* Every project-initiated reset (timed, PID1, panic, Debugger) is gated by this. */
++static uint32_t
++k70_policy_reset_enabled(const struct k70_policy *p)
++{
++	return (p->mode == K70_POLICY_MODE_LEGACY && p->auto_reboot_secs > 0u) ? 1u : 0u;
+ }
+ 
+ /* Validate a boot-argument set before publishing the read-only policy.
+@@ -133,24 +148,50 @@
+ static uint32_t
+ k70_policy_config_check(uint32_t has_k70d, uint32_t k70d_value,
+     uint32_t has_auto, uint32_t has_max, uint32_t has_inject,
++    uint32_t has_reset_test, uint32_t reset_test_value,
++    uint32_t has_usb, uint32_t usb_value,
+     uint32_t *out_mode, uint32_t *out_error)
+ {
+-	*out_mode = K70_POLICY_MODE_LEGACY;
++	*out_mode = K70_POLICY_MODE_SAFE;
+ 	*out_error = 0u;
++	if (has_usb && usb_value > 1u) {
++		*out_mode = K70_POLICY_MODE_ERROR;
++		*out_error = K70_CFG_ERR_USB_VALUE;
++		return 0u;
++	}
+ 	if (has_k70d) {
+ 		if (k70d_value != 1u) {
+ 			*out_mode = K70_POLICY_MODE_ERROR;
+-			*out_error = 1u; /* unknown k70d value */
++			*out_error = K70_CFG_ERR_K70D_VALUE;
+ 			return 0u;
+ 		}
+-		if (has_auto || has_max || has_inject) {
++		if (has_auto || has_max || has_inject || has_reset_test) {
+ 			*out_mode = K70_POLICY_MODE_ERROR;
+-			*out_error = 2u; /* D mode conflicts with legacy timing or injection args */
++			*out_error = K70_CFG_ERR_K70D_CONFLICT;
+ 			return 0u;
+ 		}
+ 		*out_mode = K70_POLICY_MODE_D;
+ 		return 1u;
+ 	}
++	if (has_reset_test) {
++		if (reset_test_value != 1u) {
++			*out_mode = K70_POLICY_MODE_ERROR;
++			*out_error = K70_CFG_ERR_RESET_TEST_VAL;
++			return 0u;
++		}
++		if (!has_auto) {
++			*out_mode = K70_POLICY_MODE_ERROR;
++			*out_error = K70_CFG_ERR_LEGACY_UNARMED;
++			return 0u;
++		}
++		*out_mode = K70_POLICY_MODE_LEGACY;
++		return 1u;
++	}
++	if (has_auto || has_max || has_inject) {
++		*out_mode = K70_POLICY_MODE_ERROR;
++		*out_error = K70_CFG_ERR_LEGACY_UNARMED;
++		return 0u;
++	}
+ 	return 1u;
+ }
+ 
+@@ -203,7 +244,7 @@
+ 			return;
+ 		}
+ 	}
+-	if (mode == K70_POLICY_MODE_D) {
++	if (mode == K70_POLICY_MODE_D || mode == K70_POLICY_MODE_SAFE) {
+ 		if (!k70_policy_secs_to_ticks(p->hb_warn_secs, freq, &tmp) ||
+ 		    !k70_policy_secs_to_ticks(p->progress_warn_secs, freq, &tmp) ||
+ 		    !k70_policy_secs_to_ticks(p->observe_secs, freq, &tmp)) {
+@@ -250,7 +291,7 @@
+ 			return 0u;
+ 		}
+ 	}
+-	if (p->mode == K70_POLICY_MODE_D) {
++	if (p->mode == K70_POLICY_MODE_D || p->mode == K70_POLICY_MODE_SAFE) {
+ 		if (!k70_policy_secs_to_ticks(p->hb_warn_secs, p->frequency, &tmp) ||
+ 		    !k70_policy_secs_to_ticks(p->progress_warn_secs, p->frequency, &tmp) ||
+ 		    !k70_policy_secs_to_ticks(p->observe_secs, p->frequency, &tmp)) {
+@@ -280,8 +321,8 @@
+ static void
+ k70_policy_note_progress(struct k70_policy *p, uint64_t now, uint32_t kind, struct k70_policy_result *out)
+ {
+-	if (p->mode != K70_POLICY_MODE_D || !p->timer_valid || now < p->origin_ticks ||
+-	    now < p->last_progress_ticks) {
++	if ((p->mode != K70_POLICY_MODE_D && p->mode != K70_POLICY_MODE_SAFE) ||
++	    !p->timer_valid || now < p->origin_ticks || now < p->last_progress_ticks) {
+ 		return;
+ 	}
+ 	p->last_progress_ticks = now;
+@@ -300,7 +341,7 @@
+ static void
+ k70_policy_set_ready(struct k70_policy *p, uint64_t now, struct k70_policy_result *out)
+ {
+-	if (p->mode != K70_POLICY_MODE_D) {
++	if (p->mode != K70_POLICY_MODE_D && p->mode != K70_POLICY_MODE_SAFE) {
+ 		return;
+ 	}
+ 	p->flags |= K70_PFLAG_READY;
+@@ -368,15 +409,24 @@
+ 		}
+ 		return;
+ 	}
+-	/* Independent PID1 fatal fault handling (legacy only when auto-reboot is armed). */
++	/* Independent PID1 fatal fault handling. Only the explicit legacy reset-test
++	 * path may reset; default SAFE and D record one snapshot and continue. */
+ 	if (source == K70_POLICY_SRC_WRITER && writer_fatal_count > 3u &&
+-	    (p->mode == K70_POLICY_MODE_D ||
++	    (p->mode == K70_POLICY_MODE_D || p->mode == K70_POLICY_MODE_SAFE ||
+ 	     (p->mode == K70_POLICY_MODE_LEGACY && p->auto_reboot_secs > 0u))) {
+-		p->last_reason = K70_DECISION_PID1_FATAL;
+-		p->reset_calls++;
+-		p->snapshot_requests++;
+-		out->reason = K70_DECISION_PID1_FATAL;
+-		out->actions = K70_ACT_RESET | K70_ACT_SNAPSHOT;
++		if (p->mode == K70_POLICY_MODE_LEGACY) {
++			p->last_reason = K70_DECISION_PID1_FATAL;
++			p->reset_calls++;
++			p->snapshot_requests++;
++			out->reason = K70_DECISION_PID1_FATAL;
++			out->actions = K70_ACT_RESET | K70_ACT_SNAPSHOT;
++		} else if (!(p->flags & K70_PFLAG_PID1_CLAIMED)) {
++			p->flags |= K70_PFLAG_PID1_CLAIMED;
++			p->last_reason = K70_DECISION_PID1_FATAL;
++			p->snapshot_requests++;
++			out->reason = K70_DECISION_PID1_FATAL;
++			out->actions = K70_ACT_SNAPSHOT;
++		}
+ 		return;
+ 	}
+ 	if (!k70_policy_validate_timer(p, now, &code)) {
+@@ -426,7 +476,7 @@
+ 		return;
+ 	}
+ 
+-	/* D mode: observation only; timed conditions never reset. */
++	/* SAFE/D observation: timed conditions never reset. */
+ 	if (source == K70_POLICY_SRC_WRITER) {
+ 		p->last_heartbeat_ticks = now;
+ 		if (progress_kind != K70_PROGRESS_NONE) {
+@@ -507,9 +557,11 @@
+ {
+ 	k70_policy_decide(p, now, K70_POLICY_SRC_IRQ, K70_PROGRESS_NONE, 0u, 0u, 0u, out);
+ 	/* IRQ never performs I/O or resets in D mode; strip writer-only actions. */
+-	if (p->mode == K70_POLICY_MODE_D) {
++	if (p->mode != K70_POLICY_MODE_LEGACY) {
+ 		out->actions &= ~(K70_ACT_SNAPSHOT | K70_ACT_RESET);
+-		out->reason = K70_DECISION_NONE;
++		if (out->reason != K70_DECISION_PID1_FATAL) {
++			out->reason = K70_DECISION_NONE;
++		}
+ 	}
+ }
+ 
+@@ -527,10 +579,13 @@
+ 	}
+ 	p->flags |= K70_PFLAG_PANIC_CLAIMED;
+ 	p->last_reason = K70_DECISION_PANIC;
+-	p->reset_calls++;
+ 	p->snapshot_requests++;
+ 	out->reason = K70_DECISION_PANIC;
+-	out->actions = K70_ACT_RESET | K70_ACT_SNAPSHOT;
++	out->actions = K70_ACT_SNAPSHOT;
++	if (k70_policy_reset_enabled (p)) {
++		p->reset_calls++;
++		out->actions |= K70_ACT_RESET;
++	}
+ }
+ 
+ static void
