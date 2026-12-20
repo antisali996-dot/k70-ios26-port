@@ -58,10 +58,22 @@ jobs:
           set -euo pipefail
           git init -q UniXNU
           git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
-          git -C UniXNU fetch -q --depth 1 origin "$UNIXNU_PIN"
+          ok=0
+          for attempt in 1 2 3 4 5 6; do
+            if GIT_TERMINAL_PROMPT=0 git -C UniXNU fetch -q --depth 1 origin "$UNIXNU_PIN"; then ok=1; break; fi
+            echo "UniXNU fetch attempt $attempt failed; retrying after $((attempt*5))s"
+            sleep $((attempt*5))
+          done
+          test "$ok" = 1 || { echo "UniXNU fetch failed after retries"; exit 1; }
           git -C UniXNU checkout -q FETCH_HEAD
           test "$(git -C UniXNU rev-parse HEAD)" = "$UNIXNU_PIN" || { echo "UniXNU not at pin"; exit 1; }
-          git -C UniXNU submodule update -q --init --recursive --depth 1
+          subok=0
+          for attempt in 1 2 3 4 5; do
+            if GIT_TERMINAL_PROMPT=0 git -C UniXNU submodule update -q --init --recursive --depth 1; then subok=1; break; fi
+            echo "UniXNU submodule attempt $attempt failed; retrying after $((attempt*5))s"
+            sleep $((attempt*5))
+          done
+          test "$subok" = 1 || { echo "UniXNU submodules failed after retries"; exit 1; }
           git -C UniXNU/drivers/RamBlock apply --check "$GITHUB_WORKSPACE/patches/upstream/ramblock-volatile-4g.patch"
           git -C UniXNU/drivers/RamBlock apply "$GITHUB_WORKSPACE/patches/upstream/ramblock-volatile-4g.patch"
           echo "DarwinBoot: $(git -C UniXNU/drivers/DarwinBoot rev-parse HEAD)"
